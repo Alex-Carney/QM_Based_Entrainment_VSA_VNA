@@ -86,11 +86,13 @@ class VectorNetworkAnalyzer:
         quantum_machine,
         local_oscillator: ILocalOscillator,
         config: dict,
+        baseline_cache=None,
     ):
         self._quantum_machine = quantum_machine
         self._local_oscillator = local_oscillator
         self._config = config
         self._stored_baseline: TraceResult | None = None
+        self._baseline_cache = baseline_cache
 
     @property
     def has_baseline(self) -> bool:
@@ -171,35 +173,65 @@ class VectorNetworkAnalyzer:
             sampling_time_per_average=elapsed_seconds / max(settings.number_of_averages, 1),
         )
 
-    # Run a sweep and store the result as a baseline reference
+    # Run a sweep and store the result as a baseline reference.
+    # If a BaselineCache is attached, also persists to the cache DB.
     def store_thru(self, settings: VNASettings) -> None:
         self._stored_baseline = self.sweep(settings)
+        if self._baseline_cache is not None:
+            self._baseline_cache.store(
+                self._stored_baseline.frequency_axis_hz,
+                self._stored_baseline.power_dbm_averaged,
+                self._stored_baseline.phase_radians_averaged,
+            )
 
     # Clear the stored baseline
     def clear_baseline(self) -> None:
         self._stored_baseline = None
 
-    # Divide result by stored baseline in the complex domain.
-    # Returns a new TraceResult with corrected I/Q and recomputed power/phase.
+    # Subtract baseline from result.
+    # If a BaselineCache is attached, retrieves an interpolated baseline
+    # (works even if the frequency grid doesn't match the original store-thru).
+    # Falls back to in-memory baseline with complex division if no cache.
+    # Raises ValueError if neither cache nor in-memory baseline exists.
     def apply_baseline(self, result: TraceResult) -> TraceResult:
+        if self._baseline_cache is not None:
+            baseline_power, baseline_phase = self._baseline_cache.retrieve(
+                result.frequency_axis_hz
+            )
+            corrected_power = result.power_dbm_averaged - baseline_power
+            corrected_phase = result.phase_radians_averaged - baseline_phase
+            corrected_power_per_sweep = result.power_dbm_per_sweep - baseline_power
+            corrected_phase_per_sweep = result.phase_radians_per_sweep - baseline_phase
+
+            return TraceResult(
+                frequency_axis_hz=result.frequency_axis_hz,
+                i_raw=result.i_raw,
+                q_raw=result.q_raw,
+                i_averaged=result.i_averaged,
+                q_averaged=result.q_averaged,
+                power_dbm_averaged=corrected_power,
+                phase_radians_averaged=corrected_phase,
+                power_dbm_per_sweep=corrected_power_per_sweep,
+                phase_radians_per_sweep=corrected_phase_per_sweep,
+                elapsed_seconds=result.elapsed_seconds,
+                sampling_time_per_average=result.sampling_time_per_average,
+            )
+
         if self._stored_baseline is None:
             raise ValueError("No baseline stored. Call store_thru() first.")
 
         baseline = self._stored_baseline
 
-        # Correct averaged data
+        # Fallback: in-memory complex division (original behavior)
         corrected_i_averaged, corrected_q_averaged = compute_baseline_corrected(
             result.i_averaged, result.q_averaged,
             baseline.i_averaged, baseline.q_averaged,
         )
-
-        # Correct per-sweep data (broadcast baseline across averages axis)
         corrected_i_raw, corrected_q_raw = compute_baseline_corrected(
             result.i_raw, result.q_raw,
             baseline.i_averaged, baseline.q_averaged,
         )
 
-        # Recompute derived quantities from corrected data
         power_dbm_per_sweep = compute_power_dbm(corrected_i_raw, corrected_q_raw)
         phase_radians_per_sweep = compute_phase_radians(corrected_i_raw, corrected_q_raw)
 
