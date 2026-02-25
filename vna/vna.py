@@ -110,7 +110,7 @@ class VectorNetworkAnalyzer:
         self._quantum_machine = quantum_machine
         self._local_oscillator = local_oscillator
         self._config = config
-        self._stored_baseline: TraceResult | None = None
+        self._stored_baseline: PowerFrequencySweep | None = None
         self._baseline_cache = baseline_cache
 
     @property
@@ -118,7 +118,7 @@ class VectorNetworkAnalyzer:
         return self._stored_baseline is not None
 
     @property
-    def baseline(self) -> TraceResult | None:
+    def baseline(self) -> PowerFrequencySweep | None:
         return self._stored_baseline
 
     # Run a frequency sweep (with optional power sweep) and return all data.
@@ -192,14 +192,15 @@ class VectorNetworkAnalyzer:
         )
 
     # Run a sweep and store the result as a baseline reference.
+    # Uses power_index=0 for the baseline (store-thru is always single power).
     # If a BaselineCache is attached, also persists to the cache DB.
     def store_thru(self, settings: VNASettings) -> None:
-        self._stored_baseline = self.sweep(settings)
+        self._stored_baseline = self.frequency_sweep(settings)
         if self._baseline_cache is not None:
             self._baseline_cache.store(
                 self._stored_baseline.frequency_axis_hz,
-                self._stored_baseline.power_dbm_averaged,
-                self._stored_baseline.phase_radians_averaged,
+                self._stored_baseline.power_dbm_averaged[0],
+                self._stored_baseline.phase_radians_averaged[0],
             )
 
     # Clear the stored baseline
@@ -208,29 +209,30 @@ class VectorNetworkAnalyzer:
 
     # Subtract baseline from result.
     # If a BaselineCache is attached, retrieves an interpolated baseline
-    # (works even if the frequency grid doesn't match the original store-thru).
+    # and subtracts in dB/radians domain (works with any frequency grid).
     # Falls back to in-memory baseline with complex division if no cache.
     # Raises ValueError if neither cache nor in-memory baseline exists.
-    def apply_baseline(self, result: TraceResult) -> TraceResult:
+    def apply_baseline(self, result: PowerFrequencySweep) -> PowerFrequencySweep:
         if self._baseline_cache is not None:
             baseline_power, baseline_phase = self._baseline_cache.retrieve(
                 result.frequency_axis_hz
             )
-            corrected_power = result.power_dbm_averaged - baseline_power
-            corrected_phase = result.phase_radians_averaged - baseline_phase
-            corrected_power_per_sweep = result.power_dbm_per_sweep - baseline_power
-            corrected_phase_per_sweep = result.phase_radians_per_sweep - baseline_phase
+            # Broadcast baseline [n_freq] across power axis [n_powers, n_freq]
+            corrected_power_averaged = result.power_dbm_averaged - baseline_power
+            corrected_phase_averaged = result.phase_radians_averaged - baseline_phase
+            # Broadcast baseline [n_freq] across [n_powers, n_averages, n_freq]
+            corrected_power_per_trace = result.power_dbm_per_trace - baseline_power
+            corrected_phase_per_trace = result.phase_radians_per_trace - baseline_phase
 
-            return TraceResult(
+            return PowerFrequencySweep(
+                power_axis_dbm=result.power_axis_dbm,
                 frequency_axis_hz=result.frequency_axis_hz,
                 i_raw=result.i_raw,
                 q_raw=result.q_raw,
-                i_averaged=result.i_averaged,
-                q_averaged=result.q_averaged,
-                power_dbm_averaged=corrected_power,
-                phase_radians_averaged=corrected_phase,
-                power_dbm_per_sweep=corrected_power_per_sweep,
-                phase_radians_per_sweep=corrected_phase_per_sweep,
+                power_dbm_per_trace=corrected_power_per_trace,
+                phase_radians_per_trace=corrected_phase_per_trace,
+                power_dbm_averaged=corrected_power_averaged,
+                phase_radians_averaged=corrected_phase_averaged,
                 elapsed_seconds=result.elapsed_seconds,
                 sampling_time_per_average=result.sampling_time_per_average,
             )
@@ -240,36 +242,40 @@ class VectorNetworkAnalyzer:
 
         baseline = self._stored_baseline
 
-        # Fallback: in-memory complex division (original behavior)
-        corrected_i_averaged, corrected_q_averaged = compute_baseline_corrected(
-            result.i_averaged, result.q_averaged,
-            baseline.i_averaged, baseline.q_averaged,
-        )
-        corrected_i_raw, corrected_q_raw = compute_baseline_corrected(
-            result.i_raw, result.q_raw,
-            baseline.i_averaged, baseline.q_averaged,
-        )
+        # In-memory fallback: complex division using baseline's first power level
+        baseline_i_averaged = np.mean(baseline.i_raw[0], axis=0)
+        baseline_q_averaged = np.mean(baseline.q_raw[0], axis=0)
 
-        power_dbm_per_sweep = compute_power_dbm(corrected_i_raw, corrected_q_raw)
-        phase_radians_per_sweep = compute_phase_radians(corrected_i_raw, corrected_q_raw)
+        # Correct raw I/Q for every power and every trace
+        corrected_i_raw = np.empty_like(result.i_raw)
+        corrected_q_raw = np.empty_like(result.q_raw)
+        for power_index in range(result.i_raw.shape[0]):
+            corrected_i_raw[power_index], corrected_q_raw[power_index] = compute_baseline_corrected(
+                result.i_raw[power_index], result.q_raw[power_index],
+                baseline_i_averaged, baseline_q_averaged,
+            )
+
+        # Recompute derived quantities from corrected I/Q
+        power_dbm_per_trace = compute_power_dbm(corrected_i_raw, corrected_q_raw)
+        phase_radians_per_trace = compute_phase_radians(corrected_i_raw, corrected_q_raw)
 
         amplitude_all = np.sqrt(corrected_i_raw**2 + corrected_q_raw**2)
-        power_linear_averaged = np.mean(amplitude_all**2 / 50.0, axis=0)
+        power_linear_averaged = np.mean(amplitude_all**2 / 50.0, axis=1)
         power_dbm_averaged = 10.0 * np.log10(power_linear_averaged * 1000.0)
-        phase_radians_averaged = compute_phase_radians(
-            corrected_i_averaged, corrected_q_averaged
-        )
 
-        return TraceResult(
+        corrected_i_averaged = np.mean(corrected_i_raw, axis=1)
+        corrected_q_averaged = np.mean(corrected_q_raw, axis=1)
+        phase_radians_averaged = compute_phase_radians(corrected_i_averaged, corrected_q_averaged)
+
+        return PowerFrequencySweep(
+            power_axis_dbm=result.power_axis_dbm,
             frequency_axis_hz=result.frequency_axis_hz,
             i_raw=corrected_i_raw,
             q_raw=corrected_q_raw,
-            i_averaged=corrected_i_averaged,
-            q_averaged=corrected_q_averaged,
+            power_dbm_per_trace=power_dbm_per_trace,
+            phase_radians_per_trace=phase_radians_per_trace,
             power_dbm_averaged=power_dbm_averaged,
             phase_radians_averaged=phase_radians_averaged,
-            power_dbm_per_sweep=power_dbm_per_sweep,
-            phase_radians_per_sweep=phase_radians_per_sweep,
             elapsed_seconds=result.elapsed_seconds,
             sampling_time_per_average=result.sampling_time_per_average,
         )
