@@ -5,41 +5,70 @@ from dataclasses import dataclass
 import numpy as np
 
 
-# Result of a single VNA sweep acquisition.
-# Contains both per-sweep raw data (for Allan deviation analysis)
-# and pre-computed averaged power/phase traces.
+# Full result of a VNA acquisition: power × averages × frequency.
+# For a simple frequency sweep (no power list), n_powers=1.
+# For a homodyne measurement (span=0), n_frequencies=1.
 @dataclass
-class TraceResult:
+class PowerFrequencySweep:
 
-    # Absolute frequencies in Hz. Shape: [n_frequencies]
+    # Amplitude scale factors in dB relative to config readout_amplitude.
+    # 0 dB = full amplitude. Shape: [n_powers]
+    power_axis_dbm: np.ndarray
+
+    # Absolute RF frequencies in Hz. Shape: [n_frequencies]
     frequency_axis_hz: np.ndarray
 
-    # Raw I quadrature for every sweep. Shape: [n_averages, n_frequencies]
+    # Raw I quadrature. Shape: [n_powers, n_averages, n_frequencies]
     i_raw: np.ndarray
 
-    # Raw Q quadrature for every sweep. Shape: [n_averages, n_frequencies]
+    # Raw Q quadrature. Shape: [n_powers, n_averages, n_frequencies]
     q_raw: np.ndarray
 
-    # Coherently averaged I quadrature. Shape: [n_frequencies]
-    i_averaged: np.ndarray
+    # Power in dBm for every single trace. Shape: [n_powers, n_averages, n_frequencies]
+    power_dbm_per_trace: np.ndarray
 
-    # Coherently averaged Q quadrature. Shape: [n_frequencies]
-    q_averaged: np.ndarray
+    # Unwrapped, detrended phase for every single trace. Shape: [n_powers, n_averages, n_frequencies]
+    phase_radians_per_trace: np.ndarray
 
-    # Incoherent average power in dBm. Shape: [n_frequencies]
+    # Incoherent average power in dBm. Shape: [n_powers, n_frequencies]
     power_dbm_averaged: np.ndarray
 
-    # Unwrapped, detrended phase in radians. Shape: [n_frequencies]
+    # Averaged phase in radians. Shape: [n_powers, n_frequencies]
     phase_radians_averaged: np.ndarray
-
-    # Power in dBm for each individual sweep. Shape: [n_averages, n_frequencies]
-    power_dbm_per_sweep: np.ndarray
-
-    # Unwrapped, detrended phase per sweep in radians. Shape: [n_averages, n_frequencies]
-    phase_radians_per_sweep: np.ndarray
 
     # Total wall-clock time for the acquisition
     elapsed_seconds: float
 
-    # Approximate time per single sweep (elapsed / n_averages)
+    # Approximate time per single averaging pass
     sampling_time_per_average: float
+
+    # Get all averages at one power level (a FrequencyTraceSet).
+    # Returns dict with keys: i, q, power_dbm, phase_radians.
+    # Each has shape [n_averages, n_frequencies].
+    def frequency_trace_set(self, power_index: int = 0) -> dict:
+        return {
+            "i": self.i_raw[power_index],
+            "q": self.q_raw[power_index],
+            "power_dbm": self.power_dbm_per_trace[power_index],
+            "phase_radians": self.phase_radians_per_trace[power_index],
+        }
+
+    # Get the averaged trace at one power level.
+    # Returns dict with keys: power_dbm, phase_radians.
+    # Each has shape [n_frequencies].
+    def averaged_trace(self, power_index: int = 0) -> dict:
+        return {
+            "power_dbm": self.power_dbm_averaged[power_index],
+            "phase_radians": self.phase_radians_averaged[power_index],
+        }
+
+    # Get all powers and averages at one frequency (a homodyne trace set).
+    # Returns dict with keys: i, q, power_dbm, phase_radians.
+    # Each has shape [n_powers, n_averages].
+    def homodyne_trace_set(self, frequency_index: int = 0) -> dict:
+        return {
+            "i": self.i_raw[:, :, frequency_index],
+            "q": self.q_raw[:, :, frequency_index],
+            "power_dbm": self.power_dbm_per_trace[:, :, frequency_index],
+            "phase_radians": self.phase_radians_per_trace[:, :, frequency_index],
+        }
