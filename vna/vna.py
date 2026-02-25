@@ -57,6 +57,11 @@ class VNASettings:
     # Minimum IF frequency in Hz (keeps away from DC)
     if_min_hz: float = 2e6
 
+    # List of power levels in dB relative to config readout_amplitude.
+    # 0 dB = full amplitude, -6 dB ≈ half amplitude, +6 dB ≈ double (max).
+    # If None, defaults to [0.0] (single power level, full amplitude).
+    power_dbm_list: list[float] | None = None
+
     # Compute the LO frequency from center, span, and if_min
     def compute_lo_frequency(self) -> float:
         return self.center_frequency_hz - self.span_frequency_hz / 2 - self.if_min_hz
@@ -74,6 +79,18 @@ class VNASettings:
         lo_frequency = self.compute_lo_frequency()
         if_frequencies = self.compute_if_frequencies()
         return lo_frequency + if_frequencies
+
+    # Convert power_dbm_list to linear amplitude scale factors for QUA amp().
+    # 0 dB → 1.0, -6 dB → ~0.5, +6 dB → ~2.0.
+    # amp() range is [-2, 2), so max is ~+6 dB.
+    def compute_amplitude_scale_factors(self) -> np.ndarray:
+        power_list = self.power_dbm_list if self.power_dbm_list is not None else [0.0]
+        return np.array([10.0 ** (power_db / 20.0) for power_db in power_list])
+
+    # Return the effective power_dbm_list (defaults to [0.0] if None).
+    def compute_power_axis_dbm(self) -> np.ndarray:
+        power_list = self.power_dbm_list if self.power_dbm_list is not None else [0.0]
+        return np.array(power_list)
 
 
 # OPX+-based Vector Network Analyzer for RF spectroscopy.
@@ -116,7 +133,7 @@ class VectorNetworkAnalyzer:
         self._local_oscillator.set_frequency(lo_frequency)
 
         # Build and execute QUA program
-        sweep_program = self._build_sweep_program(
+        sweep_program = self._build_sweep_QUA_program(
             if_frequencies, settings.number_of_averages, wait_cycles
         )
         start_time = time.time()
@@ -256,7 +273,7 @@ class VectorNetworkAnalyzer:
             sampling_time_per_average=result.sampling_time_per_average,
         )
 
-    def _build_sweep_program(
+    def _build_sweep_QUA_program(
         self,
         if_frequencies: np.ndarray,
         number_of_averages: int,
