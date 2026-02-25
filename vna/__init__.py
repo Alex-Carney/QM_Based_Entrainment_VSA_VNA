@@ -1,1 +1,21 @@
 # VNA module — OPX+-based Vector Network Analyzer for RF spectroscopy.
+#
+# SignalCoreLO is NOT exported here because it requires the sc5511a
+# hardware driver. Import it directly: from vna.signalcore import SignalCoreLO
+
+from vna.config import build_config
+from vna.lo import ILocalOscillator
+from vna.processing import compute_baseline_corrected, compute_phase_radians, compute_power_dbm
+from vna.results import TraceResult
+from vna.vna import VNASettings, VectorNetworkAnalyzer
+
+__all__ = [
+    "VectorNetworkAnalyzer",
+    "VNASettings",
+    "TraceResult",
+    "ILocalOscillator",
+    "build_config",
+    "compute_power_dbm",
+    "compute_phase_radians",
+    "compute_baseline_corrected",
+]
