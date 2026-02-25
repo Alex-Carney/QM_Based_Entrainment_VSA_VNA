@@ -1,6 +1,15 @@
 from __future__ import annotations
 
-from sc5511a import SignalCore_SC5511A
+import sys
+
+if "S:\\fitzlab\\code\\QM_fitzlab\\instrument_drivers" not in sys.path:
+    sys.path.append("S:\\fitzlab\\code\\QM_fitzlab\\instrument_drivers")
+try:
+    import sc5511a
+    from sc5511a import SignalCore_SC5511A
+except ImportError:
+    print("Could not import SignalCore SC5511A driver. Check the hardware/vna module. Ensure that Jumbo is connected.")
+    raise
 
 
 # SignalCore SC5511A local oscillator implementing ILocalOscillator.
