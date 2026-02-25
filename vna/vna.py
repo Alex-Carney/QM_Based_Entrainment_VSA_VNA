@@ -23,7 +23,7 @@ from qualang_tools.loops import from_array
 
 from vna.lo import ILocalOscillator
 from vna.processing import compute_baseline_corrected, compute_phase_radians, compute_power_dbm
-from vna.results import TraceResult
+from vna.results import PowerFrequencySweep
 
 
 # Parameters for a VNA frequency sweep.
@@ -121,22 +121,25 @@ class VectorNetworkAnalyzer:
     def baseline(self) -> TraceResult | None:
         return self._stored_baseline
 
-    # Run a frequency sweep and return all data.
-    # Sets the LO frequency, builds and executes a QUA program that sweeps
-    # the IF frequency, collects both per-sweep raw I/Q data and averaged data.
-    def sweep(self, settings: VNASettings) -> TraceResult:
+    # Run a frequency sweep (with optional power sweep) and return all data.
+    # Sets the LO frequency, builds and executes a QUA program, collects
+    # raw I/Q data, and computes power/phase from the 3D data cube.
+    def frequency_sweep(self, settings: VNASettings) -> PowerFrequencySweep:
         if_frequencies = settings.compute_if_frequencies()
         lo_frequency = settings.compute_lo_frequency()
         absolute_frequencies = settings.compute_absolute_frequencies()
         number_of_frequencies = len(if_frequencies)
         wait_cycles = max(4, settings.wait_between_points_ns // 4)
+        amplitude_scale_factors = settings.compute_amplitude_scale_factors()
+        power_axis_dbm = settings.compute_power_axis_dbm()
+        number_of_powers = len(amplitude_scale_factors)
 
         # Set LO frequency
         self._local_oscillator.set_frequency(lo_frequency)
 
         # Build and execute QUA program
         sweep_program = self._build_sweep_QUA_program(
-            if_frequencies, settings.number_of_averages, wait_cycles
+            if_frequencies, settings.number_of_averages, wait_cycles, amplitude_scale_factors
         )
         start_time = time.time()
         job = self._quantum_machine.execute(sweep_program)
@@ -144,50 +147,46 @@ class VectorNetworkAnalyzer:
         result_handles.wait_for_all_values()
         elapsed_seconds = time.time() - start_time
 
-        # Fetch results
+        # Fetch flat arrays
         i_all_raw = result_handles.get("i_all").fetch_all()
         q_all_raw = result_handles.get("q_all").fetch_all()
-        i_averaged_raw = result_handles.get("i_averaged").fetch_all()
-        q_averaged_raw = result_handles.get("q_averaged").fetch_all()
 
         # Extract values from structured arrays if needed
         if hasattr(i_all_raw, "dtype") and i_all_raw.dtype.names is not None:
             i_all_raw = i_all_raw["value"]
         if hasattr(q_all_raw, "dtype") and q_all_raw.dtype.names is not None:
             q_all_raw = q_all_raw["value"]
-        if hasattr(i_averaged_raw, "dtype") and i_averaged_raw.dtype.names is not None:
-            i_averaged_raw = i_averaged_raw["value"]
-        if hasattr(q_averaged_raw, "dtype") and q_averaged_raw.dtype.names is not None:
-            q_averaged_raw = q_averaged_raw["value"]
 
-        # Reshape raw data to [n_averages, n_frequencies]
-        i_all = np.array(i_all_raw).reshape(settings.number_of_averages, number_of_frequencies)
-        q_all = np.array(q_all_raw).reshape(settings.number_of_averages, number_of_frequencies)
-        i_averaged = np.array(i_averaged_raw)
-        q_averaged = np.array(q_averaged_raw)
+        # Reshape to [n_powers, n_averages, n_frequencies]
+        i_raw = np.array(i_all_raw).reshape(number_of_powers, settings.number_of_averages, number_of_frequencies)
+        q_raw = np.array(q_all_raw).reshape(number_of_powers, settings.number_of_averages, number_of_frequencies)
 
-        # Compute derived quantities
-        power_dbm_per_sweep = compute_power_dbm(i_all, q_all, settings.attenuation_db)
-        phase_radians_per_sweep = compute_phase_radians(i_all, q_all)
+        # Compute per-trace derived quantities (3D)
+        power_dbm_per_trace = compute_power_dbm(i_raw, q_raw, settings.attenuation_db)
+        phase_radians_per_trace = compute_phase_radians(i_raw, q_raw)
 
-        # Averaged power: incoherent average (mean of linear power, then to dBm)
-        amplitude_all = np.sqrt(i_all**2 + q_all**2)
-        power_linear_averaged = np.mean(amplitude_all**2 / 50.0, axis=0)
+        # Compute averaged quantities over the averaging axis (axis=1)
+        # Incoherent average: mean of linear power, then to dBm
+        amplitude_all = np.sqrt(i_raw**2 + q_raw**2)
+        power_linear_averaged = np.mean(amplitude_all**2 / 50.0, axis=1)
         power_dbm_averaged = (
             10.0 * np.log10(power_linear_averaged * 1000.0) + settings.attenuation_db
         )
+
+        # Coherent average for phase: mean I and Q, then phase
+        i_averaged = np.mean(i_raw, axis=1)
+        q_averaged = np.mean(q_raw, axis=1)
         phase_radians_averaged = compute_phase_radians(i_averaged, q_averaged)
 
-        return TraceResult(
+        return PowerFrequencySweep(
+            power_axis_dbm=power_axis_dbm,
             frequency_axis_hz=absolute_frequencies,
-            i_raw=i_all,
-            q_raw=q_all,
-            i_averaged=i_averaged,
-            q_averaged=q_averaged,
+            i_raw=i_raw,
+            q_raw=q_raw,
+            power_dbm_per_trace=power_dbm_per_trace,
+            phase_radians_per_trace=phase_radians_per_trace,
             power_dbm_averaged=power_dbm_averaged,
             phase_radians_averaged=phase_radians_averaged,
-            power_dbm_per_sweep=power_dbm_per_sweep,
-            phase_radians_per_sweep=phase_radians_per_sweep,
             elapsed_seconds=elapsed_seconds,
             sampling_time_per_average=elapsed_seconds / max(settings.number_of_averages, 1),
         )
