@@ -21,6 +21,7 @@ dependencies = [
     "qualang-tools[datahandler,interplot]>=0.21.0",
     "scipy>=1.16.3",
     "scipy-stubs>=1.17.1.0",
+    "sqlalchemy>=2.0.47",
 ]
 
 [tool.uv]
