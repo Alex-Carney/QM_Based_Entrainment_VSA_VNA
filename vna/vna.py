@@ -5,11 +5,13 @@ from dataclasses import dataclass
 
 import numpy as np
 from qm.qua import (
+    amp,
     declare,
     declare_stream,
     dual_demod,
     fixed,
     for_,
+    for_each_,
     measure,
     program,
     save,
@@ -278,35 +280,36 @@ class VectorNetworkAnalyzer:
         if_frequencies: np.ndarray,
         number_of_averages: int,
         wait_cycles: int,
+        amplitude_scale_factors: np.ndarray,
     ):
-        number_of_frequencies = len(if_frequencies)
-
         with program() as sweep_program:
             averaging_counter = declare(int)
             frequency_variable = declare(int)
+            amplitude_variable = declare(fixed)
             i_result = declare(fixed)
             q_result = declare(fixed)
             i_stream = declare_stream()
             q_stream = declare_stream()
 
-            with for_(averaging_counter, 0, averaging_counter < number_of_averages, averaging_counter + 1):
-                with for_(*from_array(frequency_variable, if_frequencies)):
-                    update_frequency("resonator", frequency_variable)
-                    measure(
-                        "readout",
-                        "resonator",
-                        None,
-                        dual_demod.full("cos", "out1", "sin", "out2", i_result),
-                        dual_demod.full("minus_sin", "out1", "cos", "out2", q_result),
-                    )
-                    wait(wait_cycles, "resonator")
-                    save(i_result, i_stream)
-                    save(q_result, q_stream)
+            # Loop order: power (outer) → averages (middle) → frequency (inner).
+            # Power is outside averaging so each power level gets its own trace set.
+            with for_each_(amplitude_variable, amplitude_scale_factors.tolist()):
+                with for_(averaging_counter, 0, averaging_counter < number_of_averages, averaging_counter + 1):
+                    with for_(*from_array(frequency_variable, if_frequencies)):
+                        update_frequency("resonator", frequency_variable)
+                        measure(
+                            "readout" * amp(amplitude_variable),
+                            "resonator",
+                            None,
+                            dual_demod.full("cos", "out1", "sin", "out2", i_result),
+                            dual_demod.full("minus_sin", "out1", "cos", "out2", q_result),
+                        )
+                        wait(wait_cycles, "resonator")
+                        save(i_result, i_stream)
+                        save(q_result, q_stream)
 
             with stream_processing():
                 i_stream.save_all("i_all")
                 q_stream.save_all("q_all")
-                i_stream.buffer(number_of_frequencies).average().save("i_averaged")
-                q_stream.buffer(number_of_frequencies).average().save("q_averaged")
 
         return sweep_program
