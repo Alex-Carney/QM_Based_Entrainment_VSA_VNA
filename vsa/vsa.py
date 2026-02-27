@@ -126,7 +126,6 @@ class VectorSignalAnalyzer:
         if_frequencies = settings.compute_if_frequencies()
         lo_frequency = settings.compute_lo_frequency()
         absolute_frequencies = settings.compute_absolute_frequencies()
-        number_of_frequencies = len(if_frequencies)
         wait_cycles = max(4, settings.wait_between_points_ns // 4)
 
         # Set LO frequency
@@ -146,8 +145,7 @@ class VectorSignalAnalyzer:
         i_averaged = np.array(result_handles.get("i_averaged").fetch_all())
         q_averaged = np.array(result_handles.get("q_averaged").fetch_all())
 
-        # Compute power: incoherent average from averaged I/Q
-        # (FPGA did coherent averaging; we compute power from the result)
+        # Compute power from the coherent average (FPGA-averaged I/Q)
         amplitude = np.sqrt(i_averaged**2 + q_averaged**2)
         power_watts = amplitude**2 / 50.0
         power_dbm_averaged = 10.0 * np.log10(power_watts * 1000.0)
