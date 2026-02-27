@@ -20,7 +20,7 @@ from qm.qua import (
 from qualang_tools.loops import from_array
 
 from vna.lo import ILocalOscillator
-from vna.processing import compute_phase_radians, compute_power_dbm
+from vna.processing import compute_phase_radians
 from vsa.results import EmissionSweepResult, GaplessTrackingResult
 
 # OPX+ firmware IF ceiling — not user-configurable
