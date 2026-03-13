@@ -21,7 +21,15 @@ from qualang_tools.loops import from_array
 
 from vna.lo import ILocalOscillator
 from vna.processing import compute_phase_radians
-from vsa.results import EmissionSweepResult, GaplessTrackingResult
+from vsa.results import (
+    CompositePhaseNoiseResult,
+    EmissionSweepResult,
+    GaplessTrackingResult,
+    RawADCBurstResult,
+    WindowType,
+)
+from frequency_stability.psd_stitching import compute_and_stitch_phase_noise
+from frequency_stability.software_demodulation import demodulate_raw_adc
 
 # OPX+ firmware IF ceiling — not user-configurable
 _MAX_IF_HZ = 100e6
@@ -47,6 +55,12 @@ class EmissionSweepSettings:
 
     # Wait time between measurement points in nanoseconds
     wait_between_points_ns: int = 10_000
+
+    # Readout pulse length in nanoseconds (must be a multiple of 4)
+    readout_length_ns: int = 50_000
+
+    # Integration window type for sidelobe suppression
+    window_type: WindowType = WindowType.HANN
 
     # Minimum IF frequency in Hz (keeps away from DC)
     if_min_hz: float = 50e6
@@ -100,6 +114,10 @@ class EmissionSweepSettings:
             f"number_of_averages = {self.number_of_averages} — must be >= 1"
         )
 
+        assert self.readout_length_ns % 4 == 0, (
+            f"readout_length_ns = {self.readout_length_ns} — must be a multiple of 4"
+        )
+
 
 # OPX+-based Vector Signal Analyzer for passive RF sensing.
 # Listen-only architecture: no DAC output, only ADC capture and demodulation.
@@ -112,20 +130,24 @@ class VectorSignalAnalyzer:
         quantum_machine,
         local_oscillator: ILocalOscillator,
         config: dict,
+
     ):
         self._quantum_machine = quantum_machine
         self._local_oscillator = local_oscillator
         self._config = config
 
     # Sweep IF frequencies to find emission peaks (spectrum analyzer mode).
-    # Sets the LO frequency, builds and executes a QUA program, and returns
-    # averaged I/Q data with derived power and phase.
+    # Sets the LO frequency, builds and executes a QUA program, fetches
+    # every individual trace, and computes incoherent average power.
+    # Incoherent averaging: compute power per trace first (strips random phase
+    # from free-running sources), then average the power across traces.
     def emission_sweep(self, settings: EmissionSweepSettings) -> EmissionSweepResult:
         settings.validate()
 
         if_frequencies = settings.compute_if_frequencies()
         lo_frequency = settings.compute_lo_frequency()
         absolute_frequencies = settings.compute_absolute_frequencies()
+        number_of_frequencies = len(if_frequencies)
         wait_cycles = max(4, settings.wait_between_points_ns // 4)
 
         # Set LO frequency
@@ -141,16 +163,28 @@ class VectorSignalAnalyzer:
         result_handles.wait_for_all_values()
         elapsed_seconds = time.time() - start_time
 
-        # Fetch averaged I/Q from FPGA-side averaging
-        i_averaged = np.array(result_handles.get("i_averaged").fetch_all())
-        q_averaged = np.array(result_handles.get("q_averaged").fetch_all())
+        # Fetch all individual traces — shape: [n_averages, n_frequencies]
+        i_all_raw = result_handles.get("i_all").fetch_all()
+        q_all_raw = result_handles.get("q_all").fetch_all()
 
-        # Compute power from the coherent average (FPGA-averaged I/Q)
-        amplitude = np.sqrt(i_averaged**2 + q_averaged**2)
-        power_watts = amplitude**2 / 50.0
-        power_dbm_averaged = 10.0 * np.log10(power_watts * 1000.0)
+        # Extract values from structured arrays if needed
+        if hasattr(i_all_raw, "dtype") and i_all_raw.dtype.names is not None:
+            i_all_raw = i_all_raw["value"]
+        if hasattr(q_all_raw, "dtype") and q_all_raw.dtype.names is not None:
+            q_all_raw = q_all_raw["value"]
 
-        # Phase from averaged I/Q
+        i_raw = np.array(i_all_raw).reshape(settings.number_of_averages, number_of_frequencies)
+        q_raw = np.array(q_all_raw).reshape(settings.number_of_averages, number_of_frequencies)
+
+        # Incoherent average: compute power per trace first (strips random phase),
+        # then average the linear power across all sweeps
+        power_watts_per_trace = (i_raw**2 + q_raw**2) / 50.0
+        power_watts_averaged = np.mean(power_watts_per_trace, axis=0)
+        power_dbm_averaged = 10.0 * np.log10(power_watts_averaged * 1000.0)
+
+        # Coherent averages (still useful for phase-stable signals)
+        i_averaged = np.mean(i_raw, axis=0)
+        q_averaged = np.mean(q_raw, axis=0)
         phase_radians_averaged = compute_phase_radians(i_averaged, q_averaged)
 
         return EmissionSweepResult(
@@ -183,8 +217,15 @@ class VectorSignalAnalyzer:
         result_handles.wait_for_all_values()
         elapsed_seconds = time.time() - start_time
 
-        i_raw = np.array(result_handles.get("i_raw").fetch_all())
-        q_raw = np.array(result_handles.get("q_raw").fetch_all())
+        # save_all returns structured arrays with "value" field — extract then flatten
+        i_fetched = result_handles.get("i_raw").fetch_all()
+        q_fetched = result_handles.get("q_raw").fetch_all()
+        if hasattr(i_fetched, "dtype") and i_fetched.dtype.names is not None:
+            i_fetched = i_fetched["value"]
+        if hasattr(q_fetched, "dtype") and q_fetched.dtype.names is not None:
+            q_fetched = q_fetched["value"]
+        i_raw = np.array(i_fetched).flatten()
+        q_raw = np.array(q_fetched).flatten()
 
         # Sampling interval = readout pulse length from config
         sampling_interval_ns = self._config["pulses"]["readout_pulse"]["length"]
@@ -194,6 +235,113 @@ class VectorSignalAnalyzer:
             q_raw=q_raw,
             sampling_interval_ns=sampling_interval_ns,
             if_frequency_hz=if_frequency_hz,
+            elapsed_seconds=elapsed_seconds,
+        )
+
+    # Capture raw ADC samples at the full 1 GSPS hardware rate.
+    # The FPGA acts as a pure digitizer — no on-chip demodulation.
+    # Burst duration is set by burst_readout_length_ns in the config.
+    # Returns raw samples for software demodulation in Python.
+    # Does NOT set the LO frequency — caller must set it before calling.
+    def capture_raw_adc_burst(
+        self,
+        if_frequency_hz: float = 50e6,
+    ) -> RawADCBurstResult:
+        if_frequency_hz_int = int(if_frequency_hz)
+
+        burst_program = self._build_raw_adc_burst_QUA_program(if_frequency_hz_int)
+        start_time = time.time()
+        job = self._quantum_machine.execute(burst_program)
+        result_handles = job.result_handles
+        result_handles.wait_for_all_values()
+        elapsed_seconds = time.time() - start_time
+
+        adc_input_1 = result_handles.get("adc_input_1").fetch_all()
+        adc_input_2 = result_handles.get("adc_input_2").fetch_all()
+
+        # Raw ADC streams return flat arrays at 1 GSPS (1 ns per sample).
+        # NOTE: The structured array field name "value" is verified for
+        # dual_demod streams but should be confirmed empirically for
+        # adc_trace streams on first hardware test. If the field name
+        # differs, update the key here.
+        if hasattr(adc_input_1, "dtype") and adc_input_1.dtype.names is not None:
+            adc_input_1 = adc_input_1["value"]
+        if hasattr(adc_input_2, "dtype") and adc_input_2.dtype.names is not None:
+            adc_input_2 = adc_input_2["value"]
+
+        adc_input_1 = np.array(adc_input_1).flatten()
+        adc_input_2 = np.array(adc_input_2).flatten()
+
+        return RawADCBurstResult(
+            adc_input_1=adc_input_1,
+            adc_input_2=adc_input_2,
+            adc_sample_interval_ns=1,
+            if_frequency_hz=if_frequency_hz,
+            elapsed_seconds=elapsed_seconds,
+        )
+
+    # Run a two-tier composite phase noise measurement.
+    # Tier 1 (fast): raw ADC burst at 1 GSPS → software demod → high-offset PSD.
+    # Tier 2 (slow): gapless FPGA demod at 1 MHz → low-offset PSD.
+    # The two PSDs are validated for consistency, then hard-cut at the
+    # crossover frequency and concatenated.
+    # Does NOT set the LO frequency — caller must set it before calling.
+    # Phase coherence between tiers is not required — each tier's PSD is
+    # computed independently before stitching.
+    def capture_composite_phase_noise(
+        self,
+        if_frequency_hz: float = 50e6,
+        effective_sample_rate_hz: float = 10e6,
+        gapless_number_of_samples: int = 10_000_000,
+        crossover_frequency_hz: float = 10_000.0,
+        fast_welch_nperseg: int = 1024,
+        slow_welch_nperseg: int = 8192,
+        overlap_tolerance_db: float = 3.0,
+    ) -> CompositePhaseNoiseResult:
+        overall_start_time = time.time()
+
+        # Tier 1: fast raw ADC burst (milliseconds)
+        raw_adc_result = self.capture_raw_adc_burst(if_frequency_hz)
+
+        # Software demodulation: 1 GSPS → effective sample rate
+        fast_i, fast_q, fast_sample_interval_ns = demodulate_raw_adc(
+            raw_adc=raw_adc_result.adc_input_1,
+            if_frequency_hz=if_frequency_hz,
+            adc_sample_rate_hz=1e9 / raw_adc_result.adc_sample_interval_ns,
+            effective_sample_rate_hz=effective_sample_rate_hz,
+        )
+        fast_sample_rate_hz = 1e9 / fast_sample_interval_ns
+
+        # Tier 2: slow gapless FPGA demod (seconds/minutes)
+        gapless_result = self.capture_emission_gapless(
+            if_frequency_hz=if_frequency_hz,
+            number_of_samples=gapless_number_of_samples,
+        )
+        # Slow-tier sample rate derived from result object (which itself
+        # reads from config — same source as capture_emission_gapless)
+        slow_sample_rate_hz = 1e9 / gapless_result.sampling_interval_ns
+
+        # Stitch the two PSDs
+        offset_frequency_hz, phase_noise_dbc_per_hz = compute_and_stitch_phase_noise(
+            fast_i=fast_i,
+            fast_q=fast_q,
+            fast_sample_rate_hz=fast_sample_rate_hz,
+            slow_i=gapless_result.i_raw,
+            slow_q=gapless_result.q_raw,
+            slow_sample_rate_hz=slow_sample_rate_hz,
+            crossover_frequency_hz=crossover_frequency_hz,
+            fast_welch_nperseg=fast_welch_nperseg,
+            slow_welch_nperseg=slow_welch_nperseg,
+            overlap_tolerance_db=overlap_tolerance_db,
+        )
+
+        elapsed_seconds = time.time() - overall_start_time
+
+        return CompositePhaseNoiseResult(
+            offset_frequency_hz=offset_frequency_hz,
+            phase_noise_dbc_per_hz=phase_noise_dbc_per_hz,
+            raw_adc_result=raw_adc_result,
+            gapless_result=gapless_result,
             elapsed_seconds=elapsed_seconds,
         )
 
@@ -228,8 +376,8 @@ class VectorSignalAnalyzer:
                     save(q_result, q_stream)
 
             with stream_processing():
-                i_stream.buffer(number_of_frequencies).average().save("i_averaged")
-                q_stream.buffer(number_of_frequencies).average().save("q_averaged")
+                i_stream.buffer(number_of_frequencies).save_all("i_all")
+                q_stream.buffer(number_of_frequencies).save_all("q_all")
 
         return sweep_program
 
@@ -238,6 +386,7 @@ class VectorSignalAnalyzer:
         if_frequency_hz: int,
         number_of_samples: int,
     ):
+        chunk_size = min(number_of_samples, 1_000_000)
         with program() as gapless_program:
             sample_counter = declare(int)
             i_result = declare(fixed)
@@ -262,7 +411,22 @@ class VectorSignalAnalyzer:
                 save(q_result, q_stream)
 
             with stream_processing():
-                i_stream.buffer(number_of_samples).save("i_raw")
-                q_stream.buffer(number_of_samples).save("q_raw")
+                i_stream.buffer(chunk_size).save_all("i_raw")
+                q_stream.buffer(chunk_size).save_all("q_raw")
 
         return gapless_program
+
+    def _build_raw_adc_burst_QUA_program(
+        self,
+        if_frequency_hz: int,
+    ):
+        with program() as burst_program:
+            adc_stream = declare_stream(adc_trace=True)
+            update_frequency("sensor", if_frequency_hz)
+            measure("burst_readout", "sensor", adc_stream)
+
+            with stream_processing():
+                adc_stream.input1().save("adc_input_1")
+                adc_stream.input2().save("adc_input_2")
+
+        return burst_program
