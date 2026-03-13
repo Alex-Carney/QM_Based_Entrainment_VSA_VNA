@@ -7,7 +7,13 @@
 # hardware driver. Import it directly: from vna.signalcore import SignalCoreLO
 
 from vsa.config import build_vsa_config
-from vsa.results import EmissionSweepResult, GaplessTrackingResult
+from vsa.results import (
+    CompositePhaseNoiseResult,
+    EmissionSweepResult,
+    GaplessTrackingResult,
+    RawADCBurstResult,
+    WindowType,
+)
 from vsa.vsa import EmissionSweepSettings, VectorSignalAnalyzer
 
 __all__ = [
@@ -15,5 +21,8 @@ __all__ = [
     "EmissionSweepSettings",
     "EmissionSweepResult",
     "GaplessTrackingResult",
+    "RawADCBurstResult",
+    "CompositePhaseNoiseResult",
+    "WindowType",
     "build_vsa_config",
 ]
