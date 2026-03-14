@@ -11,7 +11,7 @@ LO_SERIAL_NUMBER = "10002F1B"  # TODO: replace with your actual serial
 # ── Sweep parameters ──
 CENTER_FREQUENCY_HZ = 6e9
 SPAN_FREQUENCY_HZ = 10e6
-FREQUENCY_STEP_HZ = 100e3  # 100 kHz steps -> 101 points
+FREQUENCY_STEP_HZ = 10e3  # 100 kHz steps -> 101 points
 NUMBER_OF_AVERAGES = 100
 # If there is a power splitter (2 iq mixers), make this 21. Without a power splitter, you can use 18
 LO_POWER_DBM = 21.0
@@ -42,7 +42,7 @@ local_oscillator.set_power(LO_POWER_DBM)
 local_oscillator.set_output(True)
 print(f"LO output ON at {LO_POWER_DBM} dBm")
 
-quantum_machines_manager = QuantumMachinesManager()
+quantum_machines_manager = QuantumMachinesManager(host="192.168.88.10")
 quantum_machine = quantum_machines_manager.open_qm(config)
 print("QM connected")
 

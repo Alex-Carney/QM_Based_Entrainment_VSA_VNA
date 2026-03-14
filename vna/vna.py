@@ -14,16 +14,21 @@ from qm.qua import (
     for_each_,
     measure,
     program,
+    reset_phase,
     save,
     stream_processing,
     update_frequency,
     wait,
 )
 from qualang_tools.loops import from_array
+from qualang_tools.units import unit
 
 from vna.lo import ILocalOscillator
 from vna.processing import compute_baseline_corrected, compute_phase_radians, compute_power_dbm
-from vna.results import PowerFrequencySweep
+from vna.results import PowerFrequencySweep, RawADCResult
+
+# OPX+ firmware IF ceiling — not user-configurable
+_MAX_IF_HZ = 100e6
 
 
 # Parameters for a VNA frequency sweep.
@@ -44,9 +49,6 @@ class VNASettings:
     # Number of averaging passes
     number_of_averages: int = 100
 
-    # Readout pulse length in nanoseconds
-    readout_length_ns: int = 1000
-
     # Readout pulse amplitude in volts
     readout_amplitude: float = 0.2
 
@@ -57,7 +59,7 @@ class VNASettings:
     attenuation_db: float = 0.0
 
     # Minimum IF frequency in Hz (keeps away from DC)
-    if_min_hz: float = 2e6
+    if_min_hz: float = 50e6
 
     # List of power levels in dB relative to config readout_amplitude.
     # 0 dB = full amplitude, -6 dB ≈ half amplitude, +6 dB ≈ double (max).
@@ -94,6 +96,44 @@ class VNASettings:
         power_list = self.power_dbm_list if self.power_dbm_list is not None else [0.0]
         return np.array(power_list)
 
+    # Check all settings against hardware limits before running a sweep.
+    # Raises ValueError with a descriptive message if any check fails.
+    def validate(self) -> None:
+        assert self.if_min_hz >= 20e6, (
+            f"if_min_hz = {self.if_min_hz / 1e6:.1f} MHz is too low — "
+            f"must be >= 20.0 MHz to stay above the 1/f noise corner"
+        )
+
+        max_if_hz = self.if_min_hz + self.span_frequency_hz
+        assert max_if_hz <= _MAX_IF_HZ, (
+            f"Highest IF = {max_if_hz / 1e6:.1f} MHz exceeds firmware ceiling of "
+            f"{_MAX_IF_HZ / 1e6:.1f} MHz — reduce span or if_min"
+        )
+
+        lo_frequency_hz = self.compute_lo_frequency()
+        assert lo_frequency_hz > 0, (
+            f"LO frequency = {lo_frequency_hz / 1e6:.1f} MHz is not positive — "
+            f"check center_frequency_hz, span_frequency_hz, and if_min_hz"
+        )
+
+        amplitude_scale_factors = self.compute_amplitude_scale_factors()
+        for index, factor in enumerate(amplitude_scale_factors):
+            assert abs(factor) < 2.0, (
+                f"Amplitude scale factor [{index}] = {factor:.4f} (abs >= 2.0) — "
+                f"amp() hardware range is [-2, 2). Max power_dbm_list entry is ~+6 dB"
+            )
+
+        assert self.span_frequency_hz > 0, (
+            f"span_frequency_hz = {self.span_frequency_hz / 1e6:.1f} MHz — must be > 0"
+        )
+
+        assert self.frequency_step_hz > 0, (
+            f"frequency_step_hz = {self.frequency_step_hz / 1e6:.4f} MHz — must be > 0"
+        )
+
+        assert self.number_of_averages >= 1, (
+            f"number_of_averages = {self.number_of_averages} — must be >= 1"
+        )
 
 # OPX+-based Vector Network Analyzer for RF spectroscopy.
 # Receives all hardware dependencies via constructor injection.
@@ -124,7 +164,10 @@ class VectorNetworkAnalyzer:
     # Run a frequency sweep (with optional power sweep) and return all data.
     # Sets the LO frequency, builds and executes a QUA program, collects
     # raw I/Q data, and computes power/phase from the 3D data cube.
+    # Readout pulse length is set in the QM config, not derived from sweep settings.
     def frequency_sweep(self, settings: VNASettings) -> PowerFrequencySweep:
+        settings.validate()
+
         if_frequencies = settings.compute_if_frequencies()
         lo_frequency = settings.compute_lo_frequency()
         absolute_frequencies = settings.compute_absolute_frequencies()
@@ -195,6 +238,7 @@ class VectorNetworkAnalyzer:
     # Uses power_index=0 for the baseline (store-thru is always single power).
     # If a BaselineCache is attached, also persists to the cache DB.
     def store_thru(self, settings: VNASettings) -> None:
+        settings.validate()
         self._stored_baseline = self.frequency_sweep(settings)
         if self._baseline_cache is not None:
             self._baseline_cache.store(
@@ -279,6 +323,167 @@ class VectorNetworkAnalyzer:
             elapsed_seconds=result.elapsed_seconds,
             sampling_time_per_average=result.sampling_time_per_average,
         )
+
+    # Capture raw ADC traces to inspect signal levels and DC offsets.
+    # Measures at the current config IF frequency (no frequency sweep).
+    # Returns both averaged and single-run traces in volts for both inputs.
+    def raw_adc_trace(
+        self,
+        number_of_averages: int = 100,
+        wait_between_traces_ns: int = 10_000,
+    ) -> RawADCResult:
+        wait_cycles = max(4, wait_between_traces_ns // 4)
+
+        raw_adc_program = self._build_raw_adc_QUA_program(number_of_averages, wait_cycles)
+
+        start_time = time.time()
+        job = self._quantum_machine.execute(raw_adc_program)
+        result_handles = job.result_handles
+        result_handles.wait_for_all_values()
+        elapsed_seconds = time.time() - start_time
+
+        # Fetch and convert raw ADC counts to volts
+        units = unit()
+        adc_input_1_averaged = units.raw2volts(
+            result_handles.get("adc_input_1_averaged").fetch_all()
+        )
+        adc_input_2_averaged = units.raw2volts(
+            result_handles.get("adc_input_2_averaged").fetch_all()
+        )
+        adc_input_1_single_run = units.raw2volts(
+            result_handles.get("adc_input_1_single_run").fetch_all()
+        )
+        adc_input_2_single_run = units.raw2volts(
+            result_handles.get("adc_input_2_single_run").fetch_all()
+        )
+
+        # Time axis: 1 sample = 1 ns at OPX 1 GSPS ADC rate
+        number_of_samples = len(adc_input_1_averaged)
+        time_axis_ns = np.arange(number_of_samples)
+
+        return RawADCResult(
+            adc_input_1_averaged=adc_input_1_averaged,
+            adc_input_2_averaged=adc_input_2_averaged,
+            adc_input_1_single_run=adc_input_1_single_run,
+            adc_input_2_single_run=adc_input_2_single_run,
+            time_axis_ns=time_axis_ns,
+            elapsed_seconds=elapsed_seconds,
+        )
+
+    # Sweep IF frequencies with zero DAC drive to measure the ADC noise floor.
+    # No validation — intentionally allows sweeping into the 1/f region.
+    # Does NOT set the LO frequency — caller controls LO state.
+    # Uses amp(0) so the DACs output nothing; only ADC noise is captured.
+    def noise_floor_sweep(self, settings: VNASettings) -> PowerFrequencySweep:
+        if_frequencies = settings.compute_if_frequencies()
+        absolute_frequencies = settings.compute_absolute_frequencies()
+        number_of_frequencies = len(if_frequencies)
+        wait_cycles = max(4, settings.wait_between_points_ns // 4)
+
+        noise_program = self._build_noise_floor_QUA_program(
+            if_frequencies, settings.number_of_averages, wait_cycles
+        )
+
+        start_time = time.time()
+        job = self._quantum_machine.execute(noise_program)
+        result_handles = job.result_handles
+        result_handles.wait_for_all_values()
+        elapsed_seconds = time.time() - start_time
+
+        # Fetch flat arrays
+        i_all_raw = result_handles.get("i_all").fetch_all()
+        q_all_raw = result_handles.get("q_all").fetch_all()
+
+        # Extract values from structured arrays if needed
+        if hasattr(i_all_raw, "dtype") and i_all_raw.dtype.names is not None:
+            i_all_raw = i_all_raw["value"]
+        if hasattr(q_all_raw, "dtype") and q_all_raw.dtype.names is not None:
+            q_all_raw = q_all_raw["value"]
+
+        # Reshape to [1, n_averages, n_frequencies] — single power level (zero drive)
+        i_raw = np.array(i_all_raw).reshape(1, settings.number_of_averages, number_of_frequencies)
+        q_raw = np.array(q_all_raw).reshape(1, settings.number_of_averages, number_of_frequencies)
+
+        # Compute per-trace derived quantities
+        power_dbm_per_trace = compute_power_dbm(i_raw, q_raw)
+        phase_radians_per_trace = compute_phase_radians(i_raw, q_raw)
+
+        # Incoherent average: mean of linear power, then to dBm
+        amplitude_all = np.sqrt(i_raw**2 + q_raw**2)
+        power_linear_averaged = np.mean(amplitude_all**2 / 50.0, axis=1)
+        power_dbm_averaged = 10.0 * np.log10(power_linear_averaged * 1000.0)
+
+        # Coherent average for phase
+        i_averaged = np.mean(i_raw, axis=1)
+        q_averaged = np.mean(q_raw, axis=1)
+        phase_radians_averaged = compute_phase_radians(i_averaged, q_averaged)
+
+        return PowerFrequencySweep(
+            power_axis_dbm=np.array([0.0]),
+            frequency_axis_hz=absolute_frequencies,
+            i_raw=i_raw,
+            q_raw=q_raw,
+            power_dbm_per_trace=power_dbm_per_trace,
+            phase_radians_per_trace=phase_radians_per_trace,
+            power_dbm_averaged=power_dbm_averaged,
+            phase_radians_averaged=phase_radians_averaged,
+            elapsed_seconds=elapsed_seconds,
+            sampling_time_per_average=elapsed_seconds / max(settings.number_of_averages, 1),
+        )
+
+    def _build_noise_floor_QUA_program(
+        self,
+        if_frequencies: np.ndarray,
+        number_of_averages: int,
+        wait_cycles: int,
+    ):
+        with program() as noise_program:
+            averaging_counter = declare(int)
+            frequency_variable = declare(int)
+            i_result = declare(fixed)
+            q_result = declare(fixed)
+            i_stream = declare_stream()
+            q_stream = declare_stream()
+
+            # No power loop — single zero-drive measurement at each IF
+            with for_(averaging_counter, 0, averaging_counter < number_of_averages, averaging_counter + 1):
+                with for_(*from_array(frequency_variable, if_frequencies)):
+                    update_frequency("resonator", frequency_variable)
+                    measure(
+                        "readout" * amp(0),
+                        "resonator",
+                        None,
+                        dual_demod.full("cos", "out1", "sin", "out2", i_result),
+                        dual_demod.full("minus_sin", "out1", "cos", "out2", q_result),
+                    )
+                    wait(wait_cycles, "resonator")
+                    save(i_result, i_stream)
+                    save(q_result, q_stream)
+
+            with stream_processing():
+                i_stream.save_all("i_all")
+                q_stream.save_all("q_all")
+
+        return noise_program
+
+    def _build_raw_adc_QUA_program(self, number_of_averages: int, wait_cycles: int):
+        with program() as raw_adc_program:
+            averaging_counter = declare(int)
+            adc_stream = declare_stream(adc_trace=True)
+
+            with for_(averaging_counter, 0, averaging_counter < number_of_averages, averaging_counter + 1):
+                reset_phase("resonator")
+                measure("readout", "resonator", adc_stream)
+                wait(wait_cycles, "resonator")
+
+            with stream_processing():
+                adc_stream.input1().average().save("adc_input_1_averaged")
+                adc_stream.input2().average().save("adc_input_2_averaged")
+                # Without .average(), saves the last iteration only (single run)
+                adc_stream.input1().save("adc_input_1_single_run")
+                adc_stream.input2().save("adc_input_2_single_run")
+
+        return raw_adc_program
 
     def _build_sweep_QUA_program(
         self,

@@ -72,3 +72,27 @@ class PowerFrequencySweep:
             "power_dbm": self.power_dbm_per_trace[:, :, frequency_index],
             "phase_radians": self.phase_radians_per_trace[:, :, frequency_index],
         }
+
+
+# Raw ADC trace result from a single-frequency measurement.
+# Used to inspect signal levels, check for saturation, and measure DC offsets.
+@dataclass
+class RawADCResult:
+
+    # Averaged raw ADC trace in volts for input 1 (I). Shape: [n_samples]
+    adc_input_1_averaged: np.ndarray
+
+    # Averaged raw ADC trace in volts for input 2 (Q). Shape: [n_samples]
+    adc_input_2_averaged: np.ndarray
+
+    # Last single-run raw ADC trace in volts for input 1. Shape: [n_samples]
+    adc_input_1_single_run: np.ndarray
+
+    # Last single-run raw ADC trace in volts for input 2. Shape: [n_samples]
+    adc_input_2_single_run: np.ndarray
+
+    # Time axis in nanoseconds (1 sample = 1 ns at 1 GSPS). Shape: [n_samples]
+    time_axis_ns: np.ndarray
+
+    # Total wall-clock time for the acquisition
+    elapsed_seconds: float

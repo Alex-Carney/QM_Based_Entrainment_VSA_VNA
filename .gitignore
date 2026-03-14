@@ -3,10 +3,15 @@ __pycache__/
 *.py[oc]
 build/
 dist/
+.idea/
+.claude/
 wheels/
 *.egg-info
 
 # Virtual environments
 .venv
+.venv-lab
 
 refs/
+plans/
+cache/

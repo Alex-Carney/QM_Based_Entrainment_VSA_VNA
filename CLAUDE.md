@@ -41,6 +41,14 @@ Room-temperature RF/microwave spectroscopy and VNA-like measurements using QM OP
 The OPX is used as a programmable RF instrument — frequency sweeps, S-parameter measurements,
 phase/amplitude spectroscopy. Think "software-defined VNA", not "quantum computer".
 
+**This is a STEPPED-CW VNA, NOT an FFT-based spectrum analyzer.**
+At each frequency point the OPX: (1) sets its internal LO, (2) plays a continuous-wave tone,
+(3) demodulates I and Q at that frequency. There is NO time-domain binning and NO FFT.
+Therefore **frequency_step_hz is purely sweep grid density** — it has ZERO connection to
+readout time. Readout time (integration length) is set once in the QM config and controls
+how long you integrate at each point (more time = more averaging = less noise).
+**Never derive readout time from frequency step or vice versa.**
+
 ## Tech Stack
 - **Python 3.11** managed with **uv** (`uv sync --prerelease=allow`)
 - **QM core**: `qm-qua==1.2.3`, `qualang-tools[datahandler,interplot]>=0.21.0`

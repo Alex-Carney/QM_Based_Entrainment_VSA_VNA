@@ -7,13 +7,14 @@ from vna.baseline_cache import BaselineCache
 from vna.config import build_config
 from vna.lo import ILocalOscillator
 from vna.processing import compute_baseline_corrected, compute_phase_radians, compute_power_dbm
-from vna.results import PowerFrequencySweep
+from vna.results import PowerFrequencySweep, RawADCResult
 from vna.vna import VNASettings, VectorNetworkAnalyzer
 
 __all__ = [
     "VectorNetworkAnalyzer",
     "VNASettings",
     "PowerFrequencySweep",
+    "RawADCResult",
     "ILocalOscillator",
     "BaselineCache",
     "build_config",
