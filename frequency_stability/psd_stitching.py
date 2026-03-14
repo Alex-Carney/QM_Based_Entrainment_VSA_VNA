@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import numpy as np
-from scipy.signal import welch
+
+from frequency_stability.phase_noise import compute_phase_noise_psd
 
 
 # Compute single-sideband phase noise L(f) from two tiers of I/Q data
@@ -27,14 +28,15 @@ def compute_and_stitch_phase_noise(
     fast_welch_nperseg: int = 1024,
     slow_welch_nperseg: int = 8192,
     overlap_tolerance_db: float = 3.0,
+    detrend_degree: int = 1,
 ) -> tuple[np.ndarray, np.ndarray]:
 
-    # Compute L(f) for each tier independently
-    fast_offset_frequency, fast_phase_noise = _compute_phase_noise_psd(
-        fast_i, fast_q, fast_sample_rate_hz, fast_welch_nperseg
+    # Compute L(f) for each tier independently via phase_noise module
+    fast_offset_frequency, fast_phase_noise = compute_phase_noise_psd(
+        fast_i, fast_q, fast_sample_rate_hz, fast_welch_nperseg, detrend_degree
     )
-    slow_offset_frequency, slow_phase_noise = _compute_phase_noise_psd(
-        slow_i, slow_q, slow_sample_rate_hz, slow_welch_nperseg
+    slow_offset_frequency, slow_phase_noise = compute_phase_noise_psd(
+        slow_i, slow_q, slow_sample_rate_hz, slow_welch_nperseg, detrend_degree
     )
 
     # Validate overlap region
@@ -58,47 +60,6 @@ def compute_and_stitch_phase_noise(
     ])
 
     return stitched_offset_frequency, stitched_phase_noise
-
-
-# Compute single-sideband phase noise L(f) in dBc/Hz from I/Q time series.
-#
-# Steps:
-#   1. Compute instantaneous phase via arctan2, unwrap
-#   2. Remove linear trend (carrier frequency drift)
-#   3. Compute one-sided PSD of phase residuals via Welch's method
-#   4. Convert to L(f) = 10*log10(S_phi / 2) per IEEE definition
-def _compute_phase_noise_psd(
-    i_data: np.ndarray,
-    q_data: np.ndarray,
-    sample_rate_hz: float,
-    welch_nperseg: int,
-) -> tuple[np.ndarray, np.ndarray]:
-
-    # Instantaneous phase (unwrapped)
-    phase_radians = np.unwrap(np.arctan2(q_data, i_data))
-
-    # Remove linear trend (carrier drift)
-    time_axis_seconds = np.arange(len(phase_radians)) / sample_rate_hz
-    slope, intercept = np.polyfit(time_axis_seconds, phase_radians, 1)
-    phase_residuals = phase_radians - (slope * time_axis_seconds + intercept)
-
-    # One-sided PSD of phase residuals (rad^2/Hz)
-    offset_frequency, psd_phase_rad_squared = welch(
-        phase_residuals,
-        fs=sample_rate_hz,
-        nperseg=welch_nperseg,
-        return_onesided=True,
-    )
-
-    # Skip DC bin to avoid log10(0)
-    valid_bins = offset_frequency > 0
-    offset_frequency = offset_frequency[valid_bins]
-    psd_phase_rad_squared = psd_phase_rad_squared[valid_bins]
-
-    # Convert to L(f) in dBc/Hz: IEEE definition is S_phi(f) / 2
-    phase_noise_dbc_per_hz = 10.0 * np.log10(psd_phase_rad_squared / 2.0)
-
-    return offset_frequency, phase_noise_dbc_per_hz
 
 
 # Check that the fast and slow PSDs agree in their overlap region.
