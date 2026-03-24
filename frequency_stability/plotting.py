@@ -334,7 +334,7 @@ def plot_pm_am_panel(
                        label="Slow tier")
     axes[1, 0].loglog(am_fast_taus, am_fast_adev, color="red", linewidth=1.5,
                        linestyle="--", label="Fast tier")
-    axes[1, 0].set_title(r"AM Allan Deviation $\sigma_\\alpha(\\tau)$", fontsize=14)
+    axes[1, 0].set_title(r"AM Allan Deviation $\sigma_\alpha(\tau)$", fontsize=14)
     axes[1, 0].set_xlabel(r"Observation Time $\tau$ (s)", fontsize=14)
     axes[1, 0].set_ylabel("Allan Deviation", fontsize=14)
     axes[1, 0].legend(fontsize=10)
