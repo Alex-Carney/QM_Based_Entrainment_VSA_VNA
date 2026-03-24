@@ -30,7 +30,7 @@ READOUT_LO_SERIAL_NUMBER = "10002F1B"
 # ── RF Settings ──
 # Park the LO 50 MHz below the pink oscillator's emission frequency.
 # Adjust NOMINAL_CENTER_HZ to match your oscillator's actual frequency.
-NOMINAL_CENTER_HZ = 6.681031e9
+NOMINAL_CENTER_HZ = 6.680492e9
 TARGET_IF_HZ = 50e6
 READOUT_LO_FREQUENCY_HZ = NOMINAL_CENTER_HZ - TARGET_IF_HZ
 READOUT_LO_POWER_DBM = 21.0
@@ -48,6 +48,13 @@ EFFECTIVE_SAMPLE_RATE_HZ = 20e6
 
 # PSD stitching crossover: 10 kHz (well inside the overlap region)
 CROSSOVER_FREQUENCY_HZ = 10_000.0
+
+# AM stitching: disabled by default. The fast tier (software demod) and
+# slow tier (FPGA demod) produce I/Q at different absolute scales. Phase
+# is scale-invariant (arctan2 cancels gain), but amplitude is not
+# (sqrt(I²+Q²) depends on gain). Until the two demod paths are
+# cross-calibrated, AM stitching shows a ~20 dB systematic offset.
+ENABLE_AM_STITCHING = False
 
 # ── Coarse Sweep Parameters ──
 # Quick emission sweep to find the actual carrier peak before phase noise
@@ -186,6 +193,14 @@ slow_phase_residuals, slow_fractional_amplitude = extract_pm_and_am(
     slow_result.i_raw, slow_result.q_raw, slow_sample_rate_hz
 )
 
+# Diagnostic: compare amplitude scales between tiers
+# If A0 differs significantly, AM fractional noise floors will differ
+fast_amplitude_mean = np.mean(np.sqrt(fast_i ** 2 + fast_q ** 2))
+slow_amplitude_mean = np.mean(np.sqrt(slow_result.i_raw ** 2 + slow_result.q_raw ** 2))
+print(f"  Fast tier A0 (mean amplitude): {fast_amplitude_mean:.6f}")
+print(f"  Slow tier A0 (mean amplitude): {slow_amplitude_mean:.6f}")
+print(f"  Ratio (fast/slow): {fast_amplitude_mean / slow_amplitude_mean:.2f}x")
+
 print(f"  Fast tier: {len(fast_phase_residuals)} samples at {fast_sample_rate_hz / 1e6:.1f} MHz")
 print(f"  Slow tier: {len(slow_phase_residuals)} samples at {slow_sample_rate_hz / 1e6:.1f} MHz")
 
@@ -233,12 +248,15 @@ stitched_pm_frequency_hz, stitched_pm_dbc_per_hz = stitch_psd(
     label="Phase noise",
 )
 
-stitched_am_frequency_hz, stitched_am_dbc_per_hz = stitch_psd(
-    slow_am_frequency_hz, slow_am_dbc_per_hz,
-    fast_am_frequency_hz, fast_am_dbc_per_hz,
-    crossover_frequency_hz=CROSSOVER_FREQUENCY_HZ,
-    label="AM noise",
-)
+if ENABLE_AM_STITCHING:
+    stitched_am_frequency_hz, stitched_am_dbc_per_hz = stitch_psd(
+        slow_am_frequency_hz, slow_am_dbc_per_hz,
+        fast_am_frequency_hz, fast_am_dbc_per_hz,
+        crossover_frequency_hz=CROSSOVER_FREQUENCY_HZ,
+        label="AM noise",
+    )
+else:
+    print("  AM stitching disabled (ENABLE_AM_STITCHING=False) — using slow tier only")
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -270,13 +288,14 @@ stitched_pm_taus, stitched_pm_avar = stitch_allan_variance(
 )
 stitched_pm_adev = np.sqrt(stitched_pm_avar)
 
-# Stitch AM Allan variance
-stitched_am_taus, stitched_am_avar = stitch_allan_variance(
-    fast_am_taus, fast_am_adev,
-    slow_am_taus, slow_am_adev,
-    label="AM Allan variance",
-)
-stitched_am_adev = np.sqrt(stitched_am_avar)
+if ENABLE_AM_STITCHING:
+    # Stitch AM Allan variance
+    stitched_am_taus, stitched_am_avar = stitch_allan_variance(
+        fast_am_taus, fast_am_adev,
+        slow_am_taus, slow_am_adev,
+        label="AM Allan variance",
+    )
+    stitched_am_adev = np.sqrt(stitched_am_avar)
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -312,27 +331,40 @@ plot_phase_noise_with_fit(
 # ══════════════════════════════════════════════════════════════════════
 print("\n=== Plotting 2x2 PM/AM panel ===")
 
+# When AM stitching is disabled, pass empty arrays for fast AM tier
+# so the plot only shows slow-tier AM (no misleading fast-tier overlay)
+if ENABLE_AM_STITCHING:
+    plot_am_fast_freq = fast_am_frequency_hz
+    plot_am_fast_dbc = fast_am_dbc_per_hz
+    plot_am_fast_taus = fast_am_taus
+    plot_am_fast_adev = fast_am_adev
+else:
+    plot_am_fast_freq = np.array([])
+    plot_am_fast_dbc = np.array([])
+    plot_am_fast_taus = np.array([])
+    plot_am_fast_adev = np.array([])
+
 plot_pm_am_panel(
     # PM PSD per-tier
     pm_slow_frequency_hz=slow_pm_frequency_hz,
     pm_slow_dbc_per_hz=slow_pm_dbc_per_hz,
     pm_fast_frequency_hz=fast_pm_frequency_hz,
     pm_fast_dbc_per_hz=fast_pm_dbc_per_hz,
-    # AM PSD per-tier
+    # AM PSD per-tier (fast tier empty when stitching disabled)
     am_slow_frequency_hz=slow_am_frequency_hz,
     am_slow_dbc_per_hz=slow_am_dbc_per_hz,
-    am_fast_frequency_hz=fast_am_frequency_hz,
-    am_fast_dbc_per_hz=fast_am_dbc_per_hz,
+    am_fast_frequency_hz=plot_am_fast_freq,
+    am_fast_dbc_per_hz=plot_am_fast_dbc,
     # PM Allan per-tier
     pm_slow_taus=slow_pm_taus,
     pm_slow_adev=slow_pm_adev,
     pm_fast_taus=fast_pm_taus,
     pm_fast_adev=fast_pm_adev,
-    # AM Allan per-tier
+    # AM Allan per-tier (fast tier empty when stitching disabled)
     am_slow_taus=slow_am_taus,
     am_slow_adev=slow_am_adev,
-    am_fast_taus=fast_am_taus,
-    am_fast_adev=fast_am_adev,
+    am_fast_taus=plot_am_fast_taus,
+    am_fast_adev=plot_am_fast_adev,
     title=(
         f"Pink Oscillator PM/AM — Composite "
         f"(Carrier: {NOMINAL_CENTER_HZ / 1e9:.6f} GHz)"
