@@ -1,0 +1,344 @@
+import matplotlib.pyplot as plt
+import numpy as np
+import scipy.signal as signal
+from qm import QuantumMachinesManager
+
+from frequency_stability import (
+    compute_amplitude_oadev,
+    compute_oadev,
+    compute_phase_noise_corner_frequencies,
+    compute_psd_dbc_per_hz,
+    demodulate_raw_adc,
+    extract_pm_and_am,
+    fit_phase_noise_model,
+    plot_phase_noise_with_fit,
+    plot_pm_am_panel,
+    stitch_allan_variance,
+    stitch_psd,
+)
+from vna.signalcore import SignalCoreLO
+from vsa import (
+    EmissionSweepSettings,
+    VectorSignalAnalyzer,
+    WindowType,
+    build_vsa_config,
+)
+
+# ── Hardware ──
+READOUT_LO_SERIAL_NUMBER = "10002F1B"
+
+# ── RF Settings ──
+# Park the LO 50 MHz below the pink oscillator's emission frequency.
+# Adjust NOMINAL_CENTER_HZ to match your oscillator's actual frequency.
+NOMINAL_CENTER_HZ = 6.681031e9
+TARGET_IF_HZ = 50e6
+READOUT_LO_FREQUENCY_HZ = NOMINAL_CENTER_HZ - TARGET_IF_HZ
+READOUT_LO_POWER_DBM = 21.0
+
+# ── Capture Parameters ──
+# Slow tier: 1 MHz sample rate (1000 ns readout), 10M samples = 10 seconds
+READOUT_LENGTH_NS = 1000
+GAPLESS_NUMBER_OF_SAMPLES = 10_000_000
+
+# Fast tier: 1 ms raw ADC burst at 1 GSPS (start here, reduce if FPGA errors)
+BURST_READOUT_LENGTH_NS = 1_000_000
+
+# Software demod target: 10 MHz effective rate → 5 MHz Nyquist
+EFFECTIVE_SAMPLE_RATE_HZ = 20e6
+
+# PSD stitching crossover: 10 kHz (well inside the overlap region)
+CROSSOVER_FREQUENCY_HZ = 10_000.0
+
+# ── Coarse Sweep Parameters ──
+# Quick emission sweep to find the actual carrier peak before phase noise
+COARSE_SWEEP_SPAN_HZ = 5e6
+COARSE_SWEEP_STEP_HZ = 10e3
+COARSE_SWEEP_AVERAGES = 50
+
+
+# ── Connect to hardware ──
+print("Connecting to hardware...")
+readout_lo = SignalCoreLO(READOUT_LO_SERIAL_NUMBER)
+readout_lo.set_frequency(READOUT_LO_FREQUENCY_HZ)
+readout_lo.set_power(READOUT_LO_POWER_DBM)
+readout_lo.set_output(True)
+
+config = build_vsa_config(
+    sensor_intermediate_frequency_hz=TARGET_IF_HZ,
+    readout_length_ns=READOUT_LENGTH_NS,
+    burst_readout_length_ns=BURST_READOUT_LENGTH_NS,
+    window_type=WindowType.RECTANGULAR,
+)
+
+quantum_machines_manager = QuantumMachinesManager(host="192.168.88.10")
+quantum_machine = quantum_machines_manager.open_qm(config)
+vsa = VectorSignalAnalyzer(quantum_machine, readout_lo, config)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# STEP 0: Coarse emission sweep — find the actual carrier peak
+# ══════════════════════════════════════════════════════════════════════
+print(f"\n=== Coarse emission sweep ({COARSE_SWEEP_SPAN_HZ / 1e6:.0f} MHz span) ===")
+sweep_settings = EmissionSweepSettings(
+    center_frequency_hz=NOMINAL_CENTER_HZ,
+    span_frequency_hz=COARSE_SWEEP_SPAN_HZ,
+    frequency_step_hz=COARSE_SWEEP_STEP_HZ,
+    number_of_averages=COARSE_SWEEP_AVERAGES,
+    readout_length_ns=READOUT_LENGTH_NS,
+)
+sweep_result = vsa.emission_sweep(sweep_settings)
+
+# Find the peak
+peak_index = np.argmax(sweep_result.power_dbm_averaged)
+peak_frequency_hz = sweep_result.absolute_frequency_axis_hz[peak_index]
+peak_power_dbm = sweep_result.power_dbm_averaged[peak_index]
+frequency_offset_from_nominal = peak_frequency_hz - NOMINAL_CENTER_HZ
+
+print(f"  Peak found at {peak_frequency_hz / 1e9:.6f} GHz ({peak_power_dbm:.1f} dBm)")
+print(f"  Offset from NOMINAL_CENTER_HZ: {frequency_offset_from_nominal / 1e3:+.1f} kHz")
+
+# If peak is far from nominal, warn but continue
+if abs(frequency_offset_from_nominal) > 100e3:
+    print(f"  WARNING: Peak is {frequency_offset_from_nominal / 1e3:+.0f} kHz from nominal!")
+    print(f"  Consider updating NOMINAL_CENTER_HZ to {peak_frequency_hz:.0f}")
+
+
+# ══════════════════════════════════════════════════════════════════════
+# STEP 1: Test the raw ADC burst FIRST (find FPGA buffer limit)
+# ══════════════════════════════════════════════════════════════════════
+print(f"\n=== Testing raw ADC burst ({BURST_READOUT_LENGTH_NS / 1e6:.1f} ms) ===")
+try:
+    raw_result = vsa.capture_raw_adc_burst(if_frequency_hz=TARGET_IF_HZ)
+    print(f"Raw ADC burst OK: {len(raw_result.adc_input_1)} samples in {raw_result.elapsed_seconds:.2f} s")
+    print(f"  Channel 1 range: [{raw_result.adc_input_1.min():.4f}, {raw_result.adc_input_1.max():.4f}]")
+    print(f"  Channel 2 range: [{raw_result.adc_input_2.min():.4f}, {raw_result.adc_input_2.max():.4f}]")
+except Exception as error:
+    print(f"Raw ADC burst FAILED: {error}")
+    print("Try reducing BURST_READOUT_LENGTH_NS (e.g., 100_000 for 100 us)")
+    readout_lo.set_output(False)
+    readout_lo.close()
+    raise
+
+# Plot the raw IF spectrum — shows the carrier peak as the ADC sees it
+raw_sample_rate_hz = 1e9 / raw_result.adc_sample_interval_ns
+f_raw, psd_raw = signal.welch(
+    raw_result.adc_input_1,
+    fs=raw_sample_rate_hz,
+    nperseg=min(8192, len(raw_result.adc_input_1)),
+    return_onesided=True,
+)
+valid_raw = f_raw > 0
+f_raw = f_raw[valid_raw]
+psd_raw = psd_raw[valid_raw]
+
+raw_figure, raw_axes = plt.subplots(figsize=(10, 5))
+raw_axes.plot(f_raw / 1e6, 10 * np.log10(psd_raw), color="purple", linewidth=1)
+raw_axes.axvline(TARGET_IF_HZ / 1e6, color="red", ls="--", alpha=0.7,
+                  label=f"Expected IF: {TARGET_IF_HZ / 1e6:.0f} MHz")
+raw_axes.set_title("Raw ADC Burst — IF Spectrum (carrier should be visible here)")
+raw_axes.set_xlabel("Frequency (MHz)")
+raw_axes.set_ylabel("PSD (dB)")
+raw_axes.legend()
+raw_axes.grid(True, which="both", ls="--", alpha=0.5)
+plt.tight_layout()
+plt.show(block=False)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# STEP 2: Run the full composite phase noise measurement
+# ══════════════════════════════════════════════════════════════════════
+print(f"\n=== Running composite phase noise measurement ===")
+print(f"  Fast tier: {BURST_READOUT_LENGTH_NS / 1e6:.1f} ms raw ADC burst")
+print(f"  Slow tier: {GAPLESS_NUMBER_OF_SAMPLES} samples at {1e9 / READOUT_LENGTH_NS / 1e6:.0f} MHz")
+print(f"  Crossover: {CROSSOVER_FREQUENCY_HZ / 1e3:.1f} kHz")
+
+composite_result = vsa.capture_composite_phase_noise(
+    if_frequency_hz=TARGET_IF_HZ,
+    effective_sample_rate_hz=EFFECTIVE_SAMPLE_RATE_HZ,
+    gapless_number_of_samples=GAPLESS_NUMBER_OF_SAMPLES,
+    crossover_frequency_hz=CROSSOVER_FREQUENCY_HZ,
+)
+print(f"Composite capture complete in {composite_result.elapsed_seconds:.1f} s")
+
+
+# ══════════════════════════════════════════════════════════════════════
+# STEP 3: Extract PM + AM from both tiers
+# ══════════════════════════════════════════════════════════════════════
+print("\n=== Extracting PM and AM from both tiers ===")
+
+# Re-demodulate fast tier from raw ADC (milliseconds, negligible cost)
+fast_i, fast_q, fast_sample_interval_ns = demodulate_raw_adc(
+    raw_adc=composite_result.raw_adc_result.adc_input_1,
+    if_frequency_hz=TARGET_IF_HZ,
+    adc_sample_rate_hz=1e9 / composite_result.raw_adc_result.adc_sample_interval_ns,
+    effective_sample_rate_hz=EFFECTIVE_SAMPLE_RATE_HZ,
+)
+fast_sample_rate_hz = 1e9 / fast_sample_interval_ns
+
+slow_result = composite_result.gapless_result
+slow_sample_rate_hz = 1e9 / slow_result.sampling_interval_ns
+
+# Extract PM (phase residuals) and AM (fractional amplitude) from each tier
+fast_phase_residuals, fast_fractional_amplitude = extract_pm_and_am(
+    fast_i, fast_q, fast_sample_rate_hz
+)
+slow_phase_residuals, slow_fractional_amplitude = extract_pm_and_am(
+    slow_result.i_raw, slow_result.q_raw, slow_sample_rate_hz
+)
+
+print(f"  Fast tier: {len(fast_phase_residuals)} samples at {fast_sample_rate_hz / 1e6:.1f} MHz")
+print(f"  Slow tier: {len(slow_phase_residuals)} samples at {slow_sample_rate_hz / 1e6:.1f} MHz")
+
+
+# ══════════════════════════════════════════════════════════════════════
+# STEP 4: Compute per-tier PSDs using the shared Welch helper
+# ══════════════════════════════════════════════════════════════════════
+print("\n=== Computing per-tier PSDs ===")
+
+FAST_WELCH_NPERSEG = 1024
+SLOW_WELCH_NPERSEG = 8192
+WELCH_WINDOW = "hann"
+
+# PM PSDs
+fast_pm_frequency_hz, fast_pm_dbc_per_hz = compute_psd_dbc_per_hz(
+    fast_phase_residuals, fast_sample_rate_hz, FAST_WELCH_NPERSEG, WELCH_WINDOW
+)
+slow_pm_frequency_hz, slow_pm_dbc_per_hz = compute_psd_dbc_per_hz(
+    slow_phase_residuals, slow_sample_rate_hz, SLOW_WELCH_NPERSEG, WELCH_WINDOW
+)
+
+# AM PSDs
+fast_am_frequency_hz, fast_am_dbc_per_hz = compute_psd_dbc_per_hz(
+    fast_fractional_amplitude, fast_sample_rate_hz, FAST_WELCH_NPERSEG, WELCH_WINDOW
+)
+slow_am_frequency_hz, slow_am_dbc_per_hz = compute_psd_dbc_per_hz(
+    slow_fractional_amplitude, slow_sample_rate_hz, SLOW_WELCH_NPERSEG, WELCH_WINDOW
+)
+
+print(f"  Fast PM PSD: {len(fast_pm_frequency_hz)} bins, "
+      f"{fast_pm_frequency_hz[0]:.1f} - {fast_pm_frequency_hz[-1]:.0f} Hz")
+print(f"  Slow PM PSD: {len(slow_pm_frequency_hz)} bins, "
+      f"{slow_pm_frequency_hz[0]:.3f} - {slow_pm_frequency_hz[-1]:.0f} Hz")
+
+
+# ══════════════════════════════════════════════════════════════════════
+# STEP 5: Stitch PSDs for PM and AM
+# ══════════════════════════════════════════════════════════════════════
+print("\n=== Stitching PSDs ===")
+
+stitched_pm_frequency_hz, stitched_pm_dbc_per_hz = stitch_psd(
+    slow_pm_frequency_hz, slow_pm_dbc_per_hz,
+    fast_pm_frequency_hz, fast_pm_dbc_per_hz,
+    crossover_frequency_hz=CROSSOVER_FREQUENCY_HZ,
+    label="Phase noise",
+)
+
+stitched_am_frequency_hz, stitched_am_dbc_per_hz = stitch_psd(
+    slow_am_frequency_hz, slow_am_dbc_per_hz,
+    fast_am_frequency_hz, fast_am_dbc_per_hz,
+    crossover_frequency_hz=CROSSOVER_FREQUENCY_HZ,
+    label="AM noise",
+)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# STEP 6: Per-tier Allan deviations and stitching
+# ══════════════════════════════════════════════════════════════════════
+print("\n=== Computing per-tier Allan deviations ===")
+
+# PM OADEV (phase residuals → time error → allantools)
+fast_pm_taus, fast_pm_adev, _, _ = compute_oadev(
+    fast_phase_residuals, fast_sample_rate_hz, NOMINAL_CENTER_HZ
+)
+slow_pm_taus, slow_pm_adev, _, _ = compute_oadev(
+    slow_phase_residuals, slow_sample_rate_hz, NOMINAL_CENTER_HZ
+)
+
+# AM OADEV (fractional amplitude → allantools with data_type="freq")
+fast_am_taus, fast_am_adev, _, _ = compute_amplitude_oadev(
+    fast_fractional_amplitude, fast_sample_rate_hz
+)
+slow_am_taus, slow_am_adev, _, _ = compute_amplitude_oadev(
+    slow_fractional_amplitude, slow_sample_rate_hz
+)
+
+# Stitch PM Allan variance
+stitched_pm_taus, stitched_pm_avar = stitch_allan_variance(
+    fast_pm_taus, fast_pm_adev,
+    slow_pm_taus, slow_pm_adev,
+    label="PM Allan variance",
+)
+stitched_pm_adev = np.sqrt(stitched_pm_avar)
+
+# Stitch AM Allan variance
+stitched_am_taus, stitched_am_avar = stitch_allan_variance(
+    fast_am_taus, fast_am_adev,
+    slow_am_taus, slow_am_adev,
+    label="AM Allan variance",
+)
+stitched_am_adev = np.sqrt(stitched_am_avar)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# STEP 7: PM power-law fit on stitched PSD
+# ══════════════════════════════════════════════════════════════════════
+print("\n=== Fitting phase noise power-law model ===")
+phase_noise_coefficients = fit_phase_noise_model(
+    stitched_pm_frequency_hz,
+    stitched_pm_dbc_per_hz,
+)
+corner_frequencies = compute_phase_noise_corner_frequencies(phase_noise_coefficients)
+
+print(f"  b_0  (white phase):    {phase_noise_coefficients.white_phase:.2e}")
+print(f"  b_-1 (flicker phase):  {phase_noise_coefficients.flicker_phase:.2e}")
+print(f"  b_-2 (white freq):     {phase_noise_coefficients.white_frequency:.2e}")
+print(f"  b_-3 (flicker freq):   {phase_noise_coefficients.flicker_frequency:.2e}")
+print("  Corner frequencies:")
+for corner_name, corner_value in corner_frequencies.items():
+    if corner_value is not None:
+        print(f"    {corner_name}: {corner_value:.0f} Hz")
+
+# Show the dedicated fit plot
+plot_phase_noise_with_fit(
+    stitched_pm_frequency_hz,
+    stitched_pm_dbc_per_hz,
+    phase_noise_coefficients,
+    title=f"Phase Noise Fit — {NOMINAL_CENTER_HZ / 1e9:.6f} GHz",
+)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# STEP 8: Publication 2x2 panel — PM and AM, PSD and Allan
+# ══════════════════════════════════════════════════════════════════════
+print("\n=== Plotting 2x2 PM/AM panel ===")
+
+plot_pm_am_panel(
+    # PM PSD per-tier
+    pm_slow_frequency_hz=slow_pm_frequency_hz,
+    pm_slow_dbc_per_hz=slow_pm_dbc_per_hz,
+    pm_fast_frequency_hz=fast_pm_frequency_hz,
+    pm_fast_dbc_per_hz=fast_pm_dbc_per_hz,
+    # AM PSD per-tier
+    am_slow_frequency_hz=slow_am_frequency_hz,
+    am_slow_dbc_per_hz=slow_am_dbc_per_hz,
+    am_fast_frequency_hz=fast_am_frequency_hz,
+    am_fast_dbc_per_hz=fast_am_dbc_per_hz,
+    # PM Allan per-tier
+    pm_slow_taus=slow_pm_taus,
+    pm_slow_adev=slow_pm_adev,
+    pm_fast_taus=fast_pm_taus,
+    pm_fast_adev=fast_pm_adev,
+    # AM Allan per-tier
+    am_slow_taus=slow_am_taus,
+    am_slow_adev=slow_am_adev,
+    am_fast_taus=fast_am_taus,
+    am_fast_adev=fast_am_adev,
+    title=(
+        f"Pink Oscillator PM/AM — Composite "
+        f"(Carrier: {NOMINAL_CENTER_HZ / 1e9:.6f} GHz)"
+    ),
+)
+
+# ── Cleanup ──
+readout_lo.set_output(False)
+readout_lo.close()
