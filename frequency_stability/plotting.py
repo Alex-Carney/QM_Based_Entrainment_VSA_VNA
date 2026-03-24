@@ -307,11 +307,11 @@ def plot_pm_am_panel(
     figure, axes = plt.subplots(2, 2, figsize=(16, 10), sharex="col")
     figure.suptitle(title or "PM / AM Noise Analysis", fontsize=16)
 
-    # Top Left: PM Allan Deviation
-    axes[0, 0].loglog(pm_slow_taus, pm_slow_adev, color="blue", linewidth=1.5,
-                       label="Slow tier")
-    axes[0, 0].loglog(pm_fast_taus, pm_fast_adev, color="red", linewidth=1.5,
-                       linestyle="--", label="Fast tier")
+    # Top Left: PM Allan Deviation (points, not lines)
+    axes[0, 0].loglog(pm_slow_taus, pm_slow_adev, color="blue",
+                       marker="o", markersize=5, linestyle="none", label="Slow tier")
+    axes[0, 0].loglog(pm_fast_taus, pm_fast_adev, color="red",
+                       marker="s", markersize=4, linestyle="none", label="Fast tier")
     axes[0, 0].set_title(r"PM Allan Deviation $\sigma_y(\tau)$", fontsize=14)
     axes[0, 0].set_ylabel("Allan Deviation", fontsize=14)
     axes[0, 0].legend(fontsize=10)
@@ -329,11 +329,11 @@ def plot_pm_am_panel(
     axes[0, 1].grid(True, which="both", ls="--", alpha=0.4)
     axes[0, 1].tick_params(labelsize=12)
 
-    # Bottom Left: AM Allan Deviation
-    axes[1, 0].loglog(am_slow_taus, am_slow_adev, color="blue", linewidth=1.5,
-                       label="Slow tier")
-    axes[1, 0].loglog(am_fast_taus, am_fast_adev, color="red", linewidth=1.5,
-                       linestyle="--", label="Fast tier")
+    # Bottom Left: AM Allan Deviation (points, not lines)
+    axes[1, 0].loglog(am_slow_taus, am_slow_adev, color="blue",
+                       marker="o", markersize=5, linestyle="none", label="Slow tier")
+    axes[1, 0].loglog(am_fast_taus, am_fast_adev, color="red",
+                       marker="s", markersize=4, linestyle="none", label="Fast tier")
     axes[1, 0].set_title(r"AM Allan Deviation $\sigma_\alpha(\tau)$", fontsize=14)
     axes[1, 0].set_xlabel(r"Observation Time $\tau$ (s)", fontsize=14)
     axes[1, 0].set_ylabel("Allan Deviation", fontsize=14)
