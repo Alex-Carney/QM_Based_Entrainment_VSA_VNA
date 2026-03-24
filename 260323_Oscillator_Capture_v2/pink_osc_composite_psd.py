@@ -51,7 +51,7 @@ EFFECTIVE_SAMPLE_RATE_HZ = 20e6
 # average. Each burst is ~5 ms, so 10 bursts = ~50 ms total hardware time.
 # More bursts = smoother fast-tier PSD without losing frequency resolution.
 # (The slow tier already has ~2400 Welch segments — it doesn't need this.)
-NUMBER_OF_FAST_BURSTS = 10
+NUMBER_OF_FAST_BURSTS = 4
 
 # PSD stitching crossover: 10 kHz (well inside the overlap region)
 CROSSOVER_FREQUENCY_HZ = 10_000.0
@@ -206,10 +206,11 @@ fast_pm_psd_accumulator = None
 fast_am_psd_accumulator = None
 fast_pm_frequency_hz = None
 
-# Also keep the LAST burst's time-domain signals for Allan deviation
-# (Allan doesn't benefit from PSD averaging — it needs a single continuous trace)
-last_fast_phase_residuals = None
-last_fast_fractional_amplitude = None
+# Also accumulate Allan variances across bursts (variance is additive
+# for independent captures — averaging N estimates reduces uncertainty by sqrt(N))
+fast_pm_avar_accumulator = None
+fast_am_avar_accumulator = None
+fast_pm_taus = None
 fast_sample_rate_hz = None
 
 for burst_index in range(NUMBER_OF_FAST_BURSTS):
@@ -240,28 +241,42 @@ for burst_index in range(NUMBER_OF_FAST_BURSTS):
     linear_pm = 10.0 ** (dbc_pm / 10.0)
     linear_am = 10.0 ** (dbc_am / 10.0)
 
+    # Compute Allan variance for this burst
+    burst_pm_taus, burst_pm_adev, _, _ = compute_oadev(
+        burst_pm, fast_sample_rate_hz, NOMINAL_CENTER_HZ
+    )
+    burst_am_taus, burst_am_adev, _, _ = compute_amplitude_oadev(
+        burst_am, fast_sample_rate_hz
+    )
+    burst_pm_avar = burst_pm_adev ** 2
+    burst_am_avar = burst_am_adev ** 2
+
     if fast_pm_psd_accumulator is None:
         fast_pm_psd_accumulator = linear_pm
         fast_am_psd_accumulator = linear_am
         fast_pm_frequency_hz = freq_pm
+        fast_pm_avar_accumulator = burst_pm_avar
+        fast_am_avar_accumulator = burst_am_avar
+        fast_pm_taus = burst_pm_taus
     else:
         fast_pm_psd_accumulator += linear_pm
         fast_am_psd_accumulator += linear_am
-
-    # Keep last burst for Allan
-    last_fast_phase_residuals = burst_pm
-    last_fast_fractional_amplitude = burst_am
+        fast_pm_avar_accumulator += burst_pm_avar
+        fast_am_avar_accumulator += burst_am_avar
 
     print(f"  Burst {burst_index + 1}/{NUMBER_OF_FAST_BURSTS} done")
 
-# Average and convert back to dBc/Hz
+# Average PSDs (linear power → dBc/Hz)
 fast_pm_dbc_per_hz = 10.0 * np.log10(fast_pm_psd_accumulator / NUMBER_OF_FAST_BURSTS)
 fast_am_frequency_hz = fast_pm_frequency_hz  # same frequency grid
 fast_am_dbc_per_hz = 10.0 * np.log10(fast_am_psd_accumulator / NUMBER_OF_FAST_BURSTS)
 
-# Use last burst for Allan (needs continuous time series, not averaged PSD)
-fast_phase_residuals = last_fast_phase_residuals
-fast_fractional_amplitude = last_fast_fractional_amplitude
+# Average Allan variances → deviation
+fast_pm_avar_averaged = fast_pm_avar_accumulator / NUMBER_OF_FAST_BURSTS
+fast_am_avar_averaged = fast_am_avar_accumulator / NUMBER_OF_FAST_BURSTS
+fast_pm_adev = np.sqrt(fast_pm_avar_averaged)
+fast_am_adev = np.sqrt(fast_am_avar_averaged)
+fast_am_taus = fast_pm_taus  # same tau grid
 
 # Diagnostic: compare amplitude scales between tiers
 fast_amplitude_mean = np.mean(np.sqrt(burst_i ** 2 + burst_q ** 2))
@@ -309,25 +324,24 @@ else:
 
 
 # ══════════════════════════════════════════════════════════════════════
-# STEP 6: Per-tier Allan deviations and stitching
+# STEP 6: Slow-tier Allan deviations + stitching
+# (Fast-tier Allan variances already averaged across bursts in Step 4)
 # ══════════════════════════════════════════════════════════════════════
-print("\n=== Computing per-tier Allan deviations ===")
+print("\n=== Computing slow-tier Allan deviations ===")
 
-# PM OADEV (phase residuals → time error → allantools)
-fast_pm_taus, fast_pm_adev, _, _ = compute_oadev(
-    fast_phase_residuals, fast_sample_rate_hz, NOMINAL_CENTER_HZ
-)
+# Slow tier PM OADEV
 slow_pm_taus, slow_pm_adev, _, _ = compute_oadev(
     slow_phase_residuals, slow_sample_rate_hz, NOMINAL_CENTER_HZ
 )
 
-# AM OADEV (fractional amplitude → allantools with data_type="freq")
-fast_am_taus, fast_am_adev, _, _ = compute_amplitude_oadev(
-    fast_fractional_amplitude, fast_sample_rate_hz
-)
+# Slow tier AM OADEV
 slow_am_taus, slow_am_adev, _, _ = compute_amplitude_oadev(
     slow_fractional_amplitude, slow_sample_rate_hz
 )
+
+print(f"  Fast tier Allan: {len(fast_pm_taus)} tau points "
+      f"({NUMBER_OF_FAST_BURSTS} bursts averaged)")
+print(f"  Slow tier Allan: {len(slow_pm_taus)} tau points (single capture)")
 
 # Stitch PM Allan variance
 stitched_pm_taus, stitched_pm_avar = stitch_allan_variance(
