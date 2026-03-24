@@ -22,7 +22,7 @@ def compute_psd_dbc_per_hz(
         fs=sample_rate_hz,
         nperseg=welch_nperseg,
         window=welch_window,
-        detrend=False,
+        detrend="constant",
         return_onesided=True,
     )
 
