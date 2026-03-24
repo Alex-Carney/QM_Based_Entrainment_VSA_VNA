@@ -7,6 +7,11 @@ from frequency_stability.noise_model import (
     NoiseModelCoefficients,
     evaluate_allan_deviation_model,
 )
+from frequency_stability.phase_noise import (
+    PhaseNoiseModelCoefficients,
+    compute_phase_noise_corner_frequencies,
+    evaluate_phase_noise_model,
+)
 
 
 # Plot single-sideband phase noise L(f) vs offset frequency.
@@ -27,6 +32,104 @@ def plot_phase_noise(
 
     plt.tight_layout()
     plt.show()
+
+
+# Plot phase noise L(f) with power-law component lines overlaid.
+# Shows measured data prominently, with individual noise component asymptotes
+# as thin dashed lines and vertical markers at corner frequencies.
+# No "total fit" curve — just the data and the component lines.
+def plot_phase_noise_with_fit(
+    offset_frequency_hz: np.ndarray,
+    phase_noise_dbc_per_hz: np.ndarray,
+    coefficients: PhaseNoiseModelCoefficients,
+    title: str | None = None,
+) -> None:
+    figure, axes = plt.subplots(figsize=(11, 7))
+
+    # Measured data — thick and prominent
+    axes.semilogx(
+        offset_frequency_hz, phase_noise_dbc_per_hz,
+        color="blue", linewidth=2, alpha=0.9, label="Measured",
+    )
+
+    # Smooth frequency axis for component lines
+    frequency_fit = np.logspace(
+        np.log10(offset_frequency_hz[0]),
+        np.log10(offset_frequency_hz[-1]),
+        500,
+    )
+
+    # Individual component asymptotes — thin dashed lines
+    # Labels use PHASE NOISE slope notation (what you see on the L(f) plot)
+    component_definitions = [
+        (r"$b_0$: White PM (flat)", coefficients.white_phase, 0, "#2ca02c"),
+        (r"$b_{-1}$: Flicker PM ($f^{-1}$)", coefficients.flicker_phase, -1, "#ff7f0e"),
+        (r"$b_{-2}$: $f^{-2}$ PM", coefficients.white_frequency, -2, "#9467bd"),
+        (r"$b_{-3}$: $f^{-3}$ PM", coefficients.flicker_frequency, -3, "#d62728"),
+    ]
+
+    data_min = np.min(phase_noise_dbc_per_hz)
+    data_max = np.max(phase_noise_dbc_per_hz)
+    plot_range = data_max - data_min
+
+    for label, coefficient_value, exponent, color in component_definitions:
+        if exponent == 0:
+            component_lf = np.full_like(frequency_fit, 10.0 * np.log10(coefficient_value))
+        else:
+            component_lf = 10.0 * np.log10(coefficient_value / frequency_fit ** (-exponent))
+
+        # Only plot if the component is within the visible range
+        if np.max(component_lf) > data_min - 20:
+            axes.semilogx(
+                frequency_fit, component_lf,
+                linestyle="--", linewidth=1, color=color,
+                alpha=0.7, label=label,
+            )
+
+    # Corner frequencies — vertical dashed lines with labels
+    corners = compute_phase_noise_corner_frequencies(coefficients)
+
+    corner_labels = {
+        "leeson_frequency_hz": (r"$f_L$ (Leeson)", "#9467bd"),
+        "flicker_corner_hz": (r"$f_c$ (flicker)", "#d62728"),
+        "flicker_phase_corner_hz": (r"$f_{1/f}$ (flicker phase)", "#ff7f0e"),
+    }
+
+    for corner_key, (corner_label, corner_color) in corner_labels.items():
+        corner_freq = corners.get(corner_key)
+        if corner_freq is not None:
+            if offset_frequency_hz[0] <= corner_freq <= offset_frequency_hz[-1]:
+                axes.axvline(
+                    corner_freq, color=corner_color,
+                    linestyle=":", linewidth=1.5, alpha=0.7,
+                )
+                axes.annotate(
+                    f"{corner_label}\n{corner_freq:.0f} Hz",
+                    xy=(corner_freq, data_max - plot_range * 0.05),
+                    fontsize=7, ha="center", color=corner_color,
+                )
+
+    # Coefficients text box — phase noise b-coefficients
+    coeff_text = (
+        f"$b_0$ (flat)      = {coefficients.white_phase:.2e}\n"
+        f"$b_{{-1}}$ ($f^{{-1}}$)  = {coefficients.flicker_phase:.2e}\n"
+        f"$b_{{-2}}$ ($f^{{-2}}$)  = {coefficients.white_frequency:.2e}\n"
+        f"$b_{{-3}}$ ($f^{{-3}}$)  = {coefficients.flicker_frequency:.2e}"
+    )
+    axes.text(
+        0.02, 0.02, coeff_text, transform=axes.transAxes,
+        fontsize=8, verticalalignment="bottom", fontfamily="monospace",
+        bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.8),
+    )
+
+    axes.set_title(title or r"Phase Noise $\mathcal{L}(f)$ — Power-Law Fit")
+    axes.set_xlabel("Frequency Offset from Carrier (Hz)")
+    axes.set_ylabel(r"$\mathcal{L}(f)$ (dBc/Hz)")
+    axes.grid(True, which="both", ls="--", alpha=0.4)
+    axes.legend(fontsize=8, loc="upper right")
+
+    plt.tight_layout()
+    plt.show(block=False)
 
 
 # Plot Overlapping Allan Deviation with optional noise model overlay
@@ -171,4 +274,85 @@ def plot_composite_phase_noise(
     axes.legend(fontsize=9)
 
     plt.tight_layout()
+    plt.show()
+
+
+# Publication-quality 2x2 panel showing PM and AM noise side by side.
+# Each subplot overlays both tiers: solid blue (slow), dashed red (fast).
+# Y-axes are independent (PM and AM live on different absolute scales).
+# X-axes are shared within columns via sharex="col".
+def plot_pm_am_panel(
+    # PM PSD — per-tier arrays
+    pm_slow_frequency_hz: np.ndarray,
+    pm_slow_dbc_per_hz: np.ndarray,
+    pm_fast_frequency_hz: np.ndarray,
+    pm_fast_dbc_per_hz: np.ndarray,
+    # AM PSD — per-tier arrays
+    am_slow_frequency_hz: np.ndarray,
+    am_slow_dbc_per_hz: np.ndarray,
+    am_fast_frequency_hz: np.ndarray,
+    am_fast_dbc_per_hz: np.ndarray,
+    # PM Allan — per-tier deviation arrays
+    pm_slow_taus: np.ndarray,
+    pm_slow_adev: np.ndarray,
+    pm_fast_taus: np.ndarray,
+    pm_fast_adev: np.ndarray,
+    # AM Allan — per-tier deviation arrays
+    am_slow_taus: np.ndarray,
+    am_slow_adev: np.ndarray,
+    am_fast_taus: np.ndarray,
+    am_fast_adev: np.ndarray,
+    title: str | None = None,
+) -> None:
+    figure, axes = plt.subplots(2, 2, figsize=(16, 10), sharex="col")
+    figure.suptitle(title or "PM / AM Noise Analysis", fontsize=16)
+
+    # Top Left: PM Allan Deviation
+    axes[0, 0].loglog(pm_slow_taus, pm_slow_adev, color="blue", linewidth=1.5,
+                       label="Slow tier")
+    axes[0, 0].loglog(pm_fast_taus, pm_fast_adev, color="red", linewidth=1.5,
+                       linestyle="--", label="Fast tier")
+    axes[0, 0].set_title(r"PM Allan Deviation $\sigma_y(\tau)$", fontsize=14)
+    axes[0, 0].set_ylabel("Allan Deviation", fontsize=14)
+    axes[0, 0].legend(fontsize=10)
+    axes[0, 0].grid(True, which="both", ls="--", alpha=0.4)
+    axes[0, 0].tick_params(labelsize=12)
+
+    # Top Right: PM PSD L(f)
+    axes[0, 1].semilogx(pm_slow_frequency_hz, pm_slow_dbc_per_hz,
+                         color="blue", linewidth=1.5, label="Slow tier")
+    axes[0, 1].semilogx(pm_fast_frequency_hz, pm_fast_dbc_per_hz,
+                         color="red", linewidth=1.5, linestyle="--", label="Fast tier")
+    axes[0, 1].set_title(r"Phase Noise $\mathcal{L}(f)$", fontsize=14)
+    axes[0, 1].set_ylabel("dBc/Hz", fontsize=14)
+    axes[0, 1].legend(fontsize=10)
+    axes[0, 1].grid(True, which="both", ls="--", alpha=0.4)
+    axes[0, 1].tick_params(labelsize=12)
+
+    # Bottom Left: AM Allan Deviation
+    axes[1, 0].loglog(am_slow_taus, am_slow_adev, color="blue", linewidth=1.5,
+                       label="Slow tier")
+    axes[1, 0].loglog(am_fast_taus, am_fast_adev, color="red", linewidth=1.5,
+                       linestyle="--", label="Fast tier")
+    axes[1, 0].set_title(r"AM Allan Deviation $\sigma_\\alpha(\\tau)$", fontsize=14)
+    axes[1, 0].set_xlabel(r"Observation Time $\tau$ (s)", fontsize=14)
+    axes[1, 0].set_ylabel("Allan Deviation", fontsize=14)
+    axes[1, 0].legend(fontsize=10)
+    axes[1, 0].grid(True, which="both", ls="--", alpha=0.4)
+    axes[1, 0].tick_params(labelsize=12)
+
+    # Bottom Right: AM PSD M(f)
+    axes[1, 1].semilogx(am_slow_frequency_hz, am_slow_dbc_per_hz,
+                         color="blue", linewidth=1.5, label="Slow tier")
+    axes[1, 1].semilogx(am_fast_frequency_hz, am_fast_dbc_per_hz,
+                         color="red", linewidth=1.5, linestyle="--", label="Fast tier")
+    axes[1, 1].set_title(r"AM Noise $\mathscr{M}(f)$", fontsize=14)
+    axes[1, 1].set_xlabel("Frequency Offset (Hz)", fontsize=14)
+    axes[1, 1].set_ylabel("dBc/Hz", fontsize=14)
+    axes[1, 1].legend(fontsize=10)
+    axes[1, 1].grid(True, which="both", ls="--", alpha=0.4)
+    axes[1, 1].tick_params(labelsize=12)
+
+    plt.tight_layout()
+    plt.subplots_adjust(top=0.93)
     plt.show()
