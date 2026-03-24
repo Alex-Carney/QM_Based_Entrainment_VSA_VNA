@@ -2,6 +2,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import scipy.signal as signal
 from qm import QuantumMachinesManager
+import time
 
 from frequency_stability import (
     compute_amplitude_oadev,
@@ -30,7 +31,7 @@ READOUT_LO_SERIAL_NUMBER = "10002F1B"
 # ── RF Settings ──
 # Park the LO 50 MHz below the pink oscillator's emission frequency.
 # Adjust NOMINAL_CENTER_HZ to match your oscillator's actual frequency.
-NOMINAL_CENTER_HZ = 6.680492e9
+NOMINAL_CENTER_HZ = 6.680437e9
 TARGET_IF_HZ = 50e6
 READOUT_LO_FREQUENCY_HZ = NOMINAL_CENTER_HZ - TARGET_IF_HZ
 READOUT_LO_POWER_DBM = 21.0
@@ -40,11 +41,17 @@ READOUT_LO_POWER_DBM = 21.0
 READOUT_LENGTH_NS = 1000
 GAPLESS_NUMBER_OF_SAMPLES = 10_000_000
 
-# Fast tier: 1 ms raw ADC burst at 1 GSPS (start here, reduce if FPGA errors)
-BURST_READOUT_LENGTH_NS = 1_000_000
+# Fast tier: 5 ms raw ADC burst at 1 GSPS
+BURST_READOUT_LENGTH_NS = 10_000_000
 
-# Software demod target: 10 MHz effective rate → 5 MHz Nyquist
+# Software demod target: 20 MHz effective rate → 10 MHz Nyquist
 EFFECTIVE_SAMPLE_RATE_HZ = 20e6
+
+# Fast tier VBW averaging: number of independent bursts to capture and
+# average. Each burst is ~5 ms, so 10 bursts = ~50 ms total hardware time.
+# More bursts = smoother fast-tier PSD without losing frequency resolution.
+# (The slow tier already has ~2400 Welch segments — it doesn't need this.)
+NUMBER_OF_FAST_BURSTS = 10
 
 # PSD stitching crossover: 10 kHz (well inside the overlap region)
 CROSSOVER_FREQUENCY_HZ = 10_000.0
@@ -80,6 +87,8 @@ config = build_vsa_config(
 quantum_machines_manager = QuantumMachinesManager(host="192.168.88.10")
 quantum_machine = quantum_machines_manager.open_qm(config)
 vsa = VectorSignalAnalyzer(quantum_machine, readout_lo, config)
+
+time.sleep(2)
 
 
 # ══════════════════════════════════════════════════════════════════════
@@ -169,69 +178,109 @@ print(f"Composite capture complete in {composite_result.elapsed_seconds:.1f} s")
 
 
 # ══════════════════════════════════════════════════════════════════════
-# STEP 3: Extract PM + AM from both tiers
+# STEP 3: Extract slow tier PM + AM (single capture, already done)
 # ══════════════════════════════════════════════════════════════════════
-print("\n=== Extracting PM and AM from both tiers ===")
-
-# Re-demodulate fast tier from raw ADC (milliseconds, negligible cost)
-fast_i, fast_q, fast_sample_interval_ns = demodulate_raw_adc(
-    raw_adc=composite_result.raw_adc_result.adc_input_1,
-    if_frequency_hz=TARGET_IF_HZ,
-    adc_sample_rate_hz=1e9 / composite_result.raw_adc_result.adc_sample_interval_ns,
-    effective_sample_rate_hz=EFFECTIVE_SAMPLE_RATE_HZ,
-)
-fast_sample_rate_hz = 1e9 / fast_sample_interval_ns
+print("\n=== Extracting PM and AM ===")
 
 slow_result = composite_result.gapless_result
 slow_sample_rate_hz = 1e9 / slow_result.sampling_interval_ns
 
-# Extract PM (phase residuals) and AM (fractional amplitude) from each tier
-fast_phase_residuals, fast_fractional_amplitude = extract_pm_and_am(
-    fast_i, fast_q, fast_sample_rate_hz
-)
 slow_phase_residuals, slow_fractional_amplitude = extract_pm_and_am(
     slow_result.i_raw, slow_result.q_raw, slow_sample_rate_hz
 )
-
-# Diagnostic: compare amplitude scales between tiers
-# If A0 differs significantly, AM fractional noise floors will differ
-fast_amplitude_mean = np.mean(np.sqrt(fast_i ** 2 + fast_q ** 2))
-slow_amplitude_mean = np.mean(np.sqrt(slow_result.i_raw ** 2 + slow_result.q_raw ** 2))
-print(f"  Fast tier A0 (mean amplitude): {fast_amplitude_mean:.6f}")
-print(f"  Slow tier A0 (mean amplitude): {slow_amplitude_mean:.6f}")
-print(f"  Ratio (fast/slow): {fast_amplitude_mean / slow_amplitude_mean:.2f}x")
-
-print(f"  Fast tier: {len(fast_phase_residuals)} samples at {fast_sample_rate_hz / 1e6:.1f} MHz")
 print(f"  Slow tier: {len(slow_phase_residuals)} samples at {slow_sample_rate_hz / 1e6:.1f} MHz")
 
 
 # ══════════════════════════════════════════════════════════════════════
-# STEP 4: Compute per-tier PSDs using the shared Welch helper
+# STEP 4: Fast tier VBW averaging — multiple bursts, averaged PSDs
 # ══════════════════════════════════════════════════════════════════════
-print("\n=== Computing per-tier PSDs ===")
+print(f"\n=== Fast tier: {NUMBER_OF_FAST_BURSTS} bursts for VBW averaging ===")
 
 FAST_WELCH_NPERSEG = 1024
 SLOW_WELCH_NPERSEG = 8192
 WELCH_WINDOW = "hann"
 
-# PM PSDs
-fast_pm_frequency_hz, fast_pm_dbc_per_hz = compute_psd_dbc_per_hz(
-    fast_phase_residuals, fast_sample_rate_hz, FAST_WELCH_NPERSEG, WELCH_WINDOW
-)
+# Accumulate fast-tier PSDs in LINEAR power across bursts, then average.
+# Averaging in linear power is correct; averaging in dB would bias the result.
+fast_pm_psd_accumulator = None
+fast_am_psd_accumulator = None
+fast_pm_frequency_hz = None
+
+# Also keep the LAST burst's time-domain signals for Allan deviation
+# (Allan doesn't benefit from PSD averaging — it needs a single continuous trace)
+last_fast_phase_residuals = None
+last_fast_fractional_amplitude = None
+fast_sample_rate_hz = None
+
+for burst_index in range(NUMBER_OF_FAST_BURSTS):
+    # Capture a fresh burst
+    raw_burst = vsa.capture_raw_adc_burst(if_frequency_hz=TARGET_IF_HZ)
+
+    # Software demodulate
+    burst_i, burst_q, burst_sample_interval_ns = demodulate_raw_adc(
+        raw_adc=raw_burst.adc_input_1,
+        if_frequency_hz=TARGET_IF_HZ,
+        adc_sample_rate_hz=1e9 / raw_burst.adc_sample_interval_ns,
+        effective_sample_rate_hz=EFFECTIVE_SAMPLE_RATE_HZ,
+    )
+    fast_sample_rate_hz = 1e9 / burst_sample_interval_ns
+
+    # Extract PM + AM
+    burst_pm, burst_am = extract_pm_and_am(burst_i, burst_q, fast_sample_rate_hz)
+
+    # Compute PSDs for this burst (in dBc/Hz)
+    freq_pm, dbc_pm = compute_psd_dbc_per_hz(
+        burst_pm, fast_sample_rate_hz, FAST_WELCH_NPERSEG, WELCH_WINDOW
+    )
+    freq_am, dbc_am = compute_psd_dbc_per_hz(
+        burst_am, fast_sample_rate_hz, FAST_WELCH_NPERSEG, WELCH_WINDOW
+    )
+
+    # Convert dBc/Hz to linear power for accumulation
+    linear_pm = 10.0 ** (dbc_pm / 10.0)
+    linear_am = 10.0 ** (dbc_am / 10.0)
+
+    if fast_pm_psd_accumulator is None:
+        fast_pm_psd_accumulator = linear_pm
+        fast_am_psd_accumulator = linear_am
+        fast_pm_frequency_hz = freq_pm
+    else:
+        fast_pm_psd_accumulator += linear_pm
+        fast_am_psd_accumulator += linear_am
+
+    # Keep last burst for Allan
+    last_fast_phase_residuals = burst_pm
+    last_fast_fractional_amplitude = burst_am
+
+    print(f"  Burst {burst_index + 1}/{NUMBER_OF_FAST_BURSTS} done")
+
+# Average and convert back to dBc/Hz
+fast_pm_dbc_per_hz = 10.0 * np.log10(fast_pm_psd_accumulator / NUMBER_OF_FAST_BURSTS)
+fast_am_frequency_hz = fast_pm_frequency_hz  # same frequency grid
+fast_am_dbc_per_hz = 10.0 * np.log10(fast_am_psd_accumulator / NUMBER_OF_FAST_BURSTS)
+
+# Use last burst for Allan (needs continuous time series, not averaged PSD)
+fast_phase_residuals = last_fast_phase_residuals
+fast_fractional_amplitude = last_fast_fractional_amplitude
+
+# Diagnostic: compare amplitude scales between tiers
+fast_amplitude_mean = np.mean(np.sqrt(burst_i ** 2 + burst_q ** 2))
+slow_amplitude_mean = np.mean(np.sqrt(slow_result.i_raw ** 2 + slow_result.q_raw ** 2))
+print(f"  Fast tier A0 (mean amplitude): {fast_amplitude_mean:.6f}")
+print(f"  Slow tier A0 (mean amplitude): {slow_amplitude_mean:.6f}")
+print(f"  Ratio (fast/slow): {fast_amplitude_mean / slow_amplitude_mean:.2f}x")
+
+# Slow tier PSDs (single capture, already has ~2400 Welch segments)
 slow_pm_frequency_hz, slow_pm_dbc_per_hz = compute_psd_dbc_per_hz(
     slow_phase_residuals, slow_sample_rate_hz, SLOW_WELCH_NPERSEG, WELCH_WINDOW
-)
-
-# AM PSDs
-fast_am_frequency_hz, fast_am_dbc_per_hz = compute_psd_dbc_per_hz(
-    fast_fractional_amplitude, fast_sample_rate_hz, FAST_WELCH_NPERSEG, WELCH_WINDOW
 )
 slow_am_frequency_hz, slow_am_dbc_per_hz = compute_psd_dbc_per_hz(
     slow_fractional_amplitude, slow_sample_rate_hz, SLOW_WELCH_NPERSEG, WELCH_WINDOW
 )
 
-print(f"  Fast PM PSD: {len(fast_pm_frequency_hz)} bins, "
-      f"{fast_pm_frequency_hz[0]:.1f} - {fast_pm_frequency_hz[-1]:.0f} Hz")
+print(f"\n  Fast PM PSD: {len(fast_pm_frequency_hz)} bins, "
+      f"{fast_pm_frequency_hz[0]:.1f} - {fast_pm_frequency_hz[-1]:.0f} Hz "
+      f"({NUMBER_OF_FAST_BURSTS} bursts averaged)")
 print(f"  Slow PM PSD: {len(slow_pm_frequency_hz)} bins, "
       f"{slow_pm_frequency_hz[0]:.3f} - {slow_pm_frequency_hz[-1]:.0f} Hz")
 
