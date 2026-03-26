@@ -1,12 +1,13 @@
-// WebSocket message types matching the backend protocol.
+// WebSocket message types matching the V2 backend protocol.
 
 // -- Param types --
 
-export interface SweepParams {
+export interface SpectrumParams {
   center_frequency_hz: number
   span_frequency_hz: number
-  frequency_step_hz: number
-  number_of_averages: number
+  rbw_hz: number
+  vbw_averages: number
+  rbw_shape?: string  // 'hann' | 'blackman' | 'flattop'
 }
 
 export interface ConnectionConfig {
@@ -14,11 +15,10 @@ export interface ConnectionConfig {
   lo_serial: string
   qm_host: string
   lo_power_dbm: number
-  readout_length_ns: number
-  window_type: string
+  burst_duration_ns?: number
 }
 
-// -- Frontend → Backend (commands) --
+// -- Frontend -> Backend (commands) --
 
 export interface ConnectCommand {
   type: 'connect'
@@ -26,19 +26,18 @@ export interface ConnectCommand {
     lo_serial: string
     lo_power_dbm: number
     qm_host: string
-    readout_length_ns: number
-    window_type: string
+    burst_duration_ns?: number
   }
 }
 
 export interface StartSweepCommand {
   type: 'start_sweep'
-  params: SweepParams
+  params: SpectrumParams
 }
 
 export interface StartContinuousCommand {
   type: 'start_continuous'
-  params: SweepParams
+  params: SpectrumParams
 }
 
 export interface StopCommand {
@@ -47,7 +46,7 @@ export interface StopCommand {
 
 export interface UpdateParamsCommand {
   type: 'update_params'
-  params: Partial<SweepParams>
+  params: Partial<SpectrumParams>
 }
 
 export interface DisconnectCommand {
@@ -62,12 +61,12 @@ export type OutgoingMessage =
   | UpdateParamsCommand
   | DisconnectCommand
 
-// -- Backend → Frontend (responses) --
+// -- Backend -> Frontend (responses) --
 
 export interface SweepResultData {
   frequency_hz: number[]
   power_dbm: number[]
-  phase_radians: number[]
+  num_points: number
   sweep_number: number
   elapsed_seconds: number
 }

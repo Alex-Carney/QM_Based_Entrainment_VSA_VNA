@@ -1,9 +1,9 @@
-import { reactive, ref } from 'vue'
+import { computed, reactive, ref } from 'vue'
 import type {
   ConnectionConfig,
   IncomingMessage,
   ServerState,
-  SweepParams,
+  SpectrumParams,
   SweepResultData,
 } from '../types/messages'
 import { useWebSocket } from './useWebSocket'
@@ -11,21 +11,52 @@ import { useWebSocket } from './useWebSocket'
 export function useSweepStore() {
   const websocket = useWebSocket()
 
-  const sweepParams = reactive<SweepParams>({
+  const spectrumParams = reactive<SpectrumParams>({
     center_frequency_hz: 6.68e9,
     span_frequency_hz: 5e6,
-    frequency_step_hz: 10e3,
-    number_of_averages: 50,
+    rbw_hz: 1000,
+    vbw_averages: 1,
+    rbw_shape: 'hann',
   })
 
   const connectionConfig = reactive<ConnectionConfig>({
-    websocket_url: 'ws://localhost:8765',
+    websocket_url: 'ws://100.85.7.68:8765',
     lo_serial: '10002F1B',
     qm_host: '192.168.88.10',
     lo_power_dbm: 21.0,
-    readout_length_ns: 1000,
-    window_type: 'HANN',
+    burst_duration_ns: 10_000_000,
   })
+
+  // Amplitude controls
+  const refLevel = ref(-10)   // dBm (y-axis top)
+  const divDb = ref(10)       // dB per division
+
+  // Frequency linkage: derived start/stop from center/span
+  const startFrequencyHz = computed(() =>
+    spectrumParams.center_frequency_hz - spectrumParams.span_frequency_hz / 2
+  )
+  const stopFrequencyHz = computed(() =>
+    spectrumParams.center_frequency_hz + spectrumParams.span_frequency_hz / 2
+  )
+
+  function setCenter(centerHz: number) {
+    spectrumParams.center_frequency_hz = centerHz
+  }
+
+  function setSpan(spanHz: number) {
+    spectrumParams.span_frequency_hz = spanHz
+  }
+
+  function setStartStop(startHz: number, stopHz: number) {
+    // Derive center and span from start/stop
+    spectrumParams.center_frequency_hz = (startHz + stopHz) / 2
+    spectrumParams.span_frequency_hz = stopHz - startHz
+  }
+
+  function fullSpan() {
+    // Full span = 80 MHz (usable IF bandwidth)
+    spectrumParams.span_frequency_hz = 80e6
+  }
 
   const latestSweepData = ref<SweepResultData | null>(null)
   const serverState = ref<ServerState>('disconnected')
@@ -72,15 +103,17 @@ export function useSweepStore() {
   }
 
   function sendConnect() {
+    const config: Record<string, unknown> = {
+      lo_serial: connectionConfig.lo_serial,
+      lo_power_dbm: connectionConfig.lo_power_dbm,
+      qm_host: connectionConfig.qm_host,
+    }
+    if (connectionConfig.burst_duration_ns) {
+      config.burst_duration_ns = connectionConfig.burst_duration_ns
+    }
     websocket.send({
       type: 'connect',
-      config: {
-        lo_serial: connectionConfig.lo_serial,
-        lo_power_dbm: connectionConfig.lo_power_dbm,
-        qm_host: connectionConfig.qm_host,
-        readout_length_ns: connectionConfig.readout_length_ns,
-        window_type: connectionConfig.window_type,
-      },
+      config: config as ConnectCommandConfig,
     })
   }
 
@@ -95,7 +128,7 @@ export function useSweepStore() {
     lastError.value = null
     websocket.send({
       type: 'start_sweep',
-      params: { ...sweepParams },
+      params: { ...spectrumParams },
     })
   }
 
@@ -104,7 +137,7 @@ export function useSweepStore() {
     lastError.value = null
     websocket.send({
       type: 'start_continuous',
-      params: { ...sweepParams },
+      params: { ...spectrumParams },
     })
   }
 
@@ -112,7 +145,7 @@ export function useSweepStore() {
     websocket.send({ type: 'stop' })
   }
 
-  function updateParams(params: Partial<SweepParams>) {
+  function updateParams(params: Partial<SpectrumParams>) {
     // Debounce: wait 300ms after last call before sending
     if (updateParamsTimer !== null) {
       clearTimeout(updateParamsTimer)
@@ -130,9 +163,9 @@ export function useSweepStore() {
     const data = latestSweepData.value
     if (!data) return
 
-    const rows = ['frequency_hz,power_dbm,phase_radians']
+    const rows = ['frequency_hz,power_dbm']
     for (let i = 0; i < data.frequency_hz.length; i++) {
-      rows.push(`${data.frequency_hz[i]},${data.power_dbm[i]},${data.phase_radians[i]}`)
+      rows.push(`${data.frequency_hz[i]},${data.power_dbm[i]}`)
     }
 
     const csvContent = rows.join('\n')
@@ -140,7 +173,7 @@ export function useSweepStore() {
     const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
     link.href = url
-    link.download = `sweep_${new Date().toISOString().replace(/[:.]/g, '-')}.csv`
+    link.download = `spectrum_${new Date().toISOString().replace(/[:.]/g, '-')}.csv`
     link.click()
     URL.revokeObjectURL(url)
   }
@@ -152,13 +185,25 @@ export function useSweepStore() {
     disconnectWebSocket,
 
     // State
-    sweepParams,
+    spectrumParams,
     connectionConfig,
     latestSweepData,
     serverState,
     lastError,
     sweepCount,
     elapsedSeconds,
+
+    // Amplitude
+    refLevel,
+    divDb,
+
+    // Frequency linkage
+    startFrequencyHz,
+    stopFrequencyHz,
+    setCenter,
+    setSpan,
+    setStartStop,
+    fullSpan,
 
     // Actions
     sendConnect,
@@ -169,4 +214,12 @@ export function useSweepStore() {
     updateParams,
     exportCsv,
   }
+}
+
+// Internal helper type for connect command config
+type ConnectCommandConfig = {
+  lo_serial: string
+  lo_power_dbm: number
+  qm_host: string
+  burst_duration_ns?: number
 }

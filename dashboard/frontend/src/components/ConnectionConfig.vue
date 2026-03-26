@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed } from 'vue'
 import type { ConnectionConfig, ServerState } from '../types/messages'
 import type { ConnectionStatus } from '../composables/useWebSocket'
 
@@ -23,8 +24,6 @@ const isHardwareActive = computed(() =>
 const isWebSocketConnected = computed(() =>
   props.websocketStatus === 'connected'
 )
-
-import { computed } from 'vue'
 </script>
 
 <template>
@@ -96,6 +95,20 @@ import { computed } from 'vue'
         @input="connectionConfig.lo_power_dbm = parseFloat(($event.target as HTMLInputElement).value) || 0"
         :disabled="isHardwareActive"
         step="0.5"
+        class="w-full bg-gray-800 border border-gray-700 rounded px-2 py-1.5 text-sm text-gray-200 disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus:border-blue-500"
+      />
+    </div>
+
+    <!-- Burst Duration (ns) — advanced -->
+    <div>
+      <label class="block text-xs text-gray-400 mb-1">Burst Duration (ns)</label>
+      <input
+        type="number"
+        :value="connectionConfig.burst_duration_ns"
+        @input="connectionConfig.burst_duration_ns = parseInt(($event.target as HTMLInputElement).value) || 10000000"
+        :disabled="isHardwareActive"
+        step="1000000"
+        min="1000000"
         class="w-full bg-gray-800 border border-gray-700 rounded px-2 py-1.5 text-sm text-gray-200 disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus:border-blue-500"
       />
     </div>

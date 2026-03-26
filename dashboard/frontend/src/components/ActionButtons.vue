@@ -11,6 +11,7 @@ const emit = defineEmits<{
   startSweep: []
   startContinuous: []
   stop: []
+  peakSearch: []
   exportCsv: []
 }>()
 
@@ -23,22 +24,22 @@ const canStop = computed(() => ['sweeping', 'continuous'].includes(props.serverS
     <h3 class="text-xs font-semibold text-gray-400 uppercase tracking-wider">Actions</h3>
 
     <div class="grid grid-cols-2 gap-2">
-      <!-- Run Single -->
+      <!-- Single -->
       <button
         @click="emit('startSweep')"
         :disabled="!canStartSweep"
         class="bg-blue-600 hover:bg-blue-500 disabled:bg-gray-700 disabled:text-gray-500 text-white text-sm font-medium py-2 px-3 rounded transition-colors disabled:cursor-not-allowed"
       >
-        Run Single
+        Single
       </button>
 
-      <!-- Continuous -->
+      <!-- Auto (continuous) -->
       <button
         @click="emit('startContinuous')"
         :disabled="!canStartSweep"
         class="bg-blue-600 hover:bg-blue-500 disabled:bg-gray-700 disabled:text-gray-500 text-white text-sm font-medium py-2 px-3 rounded transition-colors disabled:cursor-not-allowed"
       >
-        Continuous
+        Auto
       </button>
 
       <!-- Stop -->
@@ -50,14 +51,23 @@ const canStop = computed(() => ['sweeping', 'continuous'].includes(props.serverS
         Stop
       </button>
 
-      <!-- Export CSV -->
+      <!-- Peak Search -->
       <button
-        @click="emit('exportCsv')"
+        @click="emit('peakSearch')"
         :disabled="!hasData"
-        class="bg-gray-700 hover:bg-gray-600 disabled:bg-gray-800 disabled:text-gray-600 text-gray-200 text-sm font-medium py-2 px-3 rounded transition-colors disabled:cursor-not-allowed"
+        class="bg-yellow-600 hover:bg-yellow-500 disabled:bg-gray-700 disabled:text-gray-500 text-white text-sm font-medium py-2 px-3 rounded transition-colors disabled:cursor-not-allowed"
       >
-        Export CSV
+        Peak Search
       </button>
     </div>
+
+    <!-- Export CSV (full width) -->
+    <button
+      @click="emit('exportCsv')"
+      :disabled="!hasData"
+      class="w-full bg-gray-700 hover:bg-gray-600 disabled:bg-gray-800 disabled:text-gray-600 text-gray-200 text-sm font-medium py-2 px-3 rounded transition-colors disabled:cursor-not-allowed"
+    >
+      Export CSV
+    </button>
   </div>
 </template>
