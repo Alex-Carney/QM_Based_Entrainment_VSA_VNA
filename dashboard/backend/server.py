@@ -161,7 +161,7 @@ async def handler(websocket):
                             "update_params only in continuous mode"}})
                     continue
                 # Reject config-level params (require reconnect)
-                rejected = {"readout_length_ns", "window_type"} \
+                rejected = {"rbw_hz"} \
                     & set(params.keys())
                 if rejected:
                     await send_json({"type": "error",
@@ -191,7 +191,7 @@ async def single_sweep(backend, params, cancel_event, send_json):
     # Background task — doesn't block dispatch loop or heartbeat
     try:
         result = await asyncio.get_running_loop().run_in_executor(
-            hardware_executor, backend.run_emission_sweep,
+            hardware_executor, backend.capture_spectrum,
             copy.deepcopy(params))
         if not cancel_event.is_set():
             result["sweep_number"] = 1
@@ -212,7 +212,7 @@ async def continuous_loop(backend, shared_params,
         try:
             snapshot = copy.deepcopy(shared_params)
             result = await asyncio.get_running_loop().run_in_executor(
-                hardware_executor, backend.run_emission_sweep, snapshot)
+                hardware_executor, backend.capture_spectrum, snapshot)
             sweep_number += 1
             result["sweep_number"] = sweep_number
             await send_json({"type": "sweep_result", "data": result})
