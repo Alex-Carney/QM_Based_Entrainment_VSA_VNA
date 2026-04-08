@@ -28,6 +28,12 @@ buttons.
 - Rewrite `hardware/serial_numbers.py` and `hardware/controller.py` to match
   the new circuit.
 - Simplify `260323_Oscillator_Capture_v2/set_hardware_mode.py` to the new API.
+- Migrate `260323_Oscillator_Capture_v2/run_composite_psd.py` and
+  `260323_Oscillator_Capture_v2/collect_all_modes.py` to the new API. These
+  are capture scripts that depend on `MeasurementMode.readout_target` and the
+  old `configure()` signature and would otherwise break. Migration is
+  API-level only — no attempt to redesign the underlying experiments for the
+  new power-combined circuit (that's follow-up work).
 - Build `dashtool.py` — a single-file PyQt5 window with 3 buttons.
 
 **Out of scope:**
@@ -35,7 +41,13 @@ buttons.
 - Configurable phase shifter / current source from the GUI.
 - Async execution of button presses (they're fast enough to block the UI).
 - A proper multi-mode dashboard (that was the scrapped experiment).
-- Any changes to `frequency_stability/`, `vsa/`, `vna/`, or capture scripts.
+- Any changes to `frequency_stability/`, `vsa/`, `vna/`.
+- Scientific redesign of the capture scripts for the new circuit. The old
+  `PINK_COUPLED` and `BLUE_COUPLED` modes had a feedback path between
+  oscillators; that feedback path no longer exists, so a 1:1 semantic
+  translation isn't possible. Migration collapses both to
+  `BOTH_FREE_RUNNING` (labeled separately by center carrier in
+  `collect_all_modes.py`).
 
 ## Hardware Map (New Circuit)
 
@@ -121,6 +133,19 @@ coupling switch construction. Still owns:
   that want to program phase/current; **not called by `configure()`**
 - `apply_blue_setpoints(BlueHardwareSetpoints)` — same
 - `_kill_pink_loop_gain()` / `_kill_blue_loop_gain()` — still 50 dB
+
+**Setpoint dataclass field shrink.** `digital_attenuation_db` is **removed**
+from both `PinkHardwareSetpoints` and `BlueHardwareSetpoints`. The LDA is
+now fully owned by `configure()` / `MeasurementMode`. The dataclasses shrink
+to just "analog tuning" concerns:
+- `PinkHardwareSetpoints`: `phase_shifter_degrees`, `magnetic_field_current_amps`
+- `BlueHardwareSetpoints`: `phase_shifter_degrees`
+
+This prevents the footgun of `apply_pink_setpoints()` silently re-enabling
+pink's loop (default 0 dB) after a `configure(DRIVE_BLUE)` that killed it.
+With LDA out of the setpoints, call ordering no longer matters: you can
+call `apply_*_setpoints()` either before or after `configure()` without
+clobbering loop-gain state.
 
 **New helpers:**
 - `_full_gain_pink()` — sets pink LDA to 0 dB
