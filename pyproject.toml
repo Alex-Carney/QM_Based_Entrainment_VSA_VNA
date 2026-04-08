@@ -31,7 +31,7 @@ dependencies = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["vna*", "vsa*", "frequency_stability*", "dashboard.backend*"]
+include = ["vna*", "vsa*", "frequency_stability*", "hardware*"]
 
 [tool.uv]
 required-environments = [
