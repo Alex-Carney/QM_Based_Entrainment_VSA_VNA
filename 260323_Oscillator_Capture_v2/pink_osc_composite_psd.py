@@ -5,6 +5,7 @@ from qm import QuantumMachinesManager
 import time
 
 from frequency_stability import (
+    PhaseNoiseSlope,
     compute_amplitude_oadev,
     compute_oadev,
     compute_phase_noise_corner_frequencies,
@@ -31,7 +32,7 @@ READOUT_LO_SERIAL_NUMBER = "10002F1B"
 # ── RF Settings ──
 # Park the LO 50 MHz below the pink oscillator's emission frequency.
 # Adjust NOMINAL_CENTER_HZ to match your oscillator's actual frequency.
-NOMINAL_CENTER_HZ = 6.680437e9
+NOMINAL_CENTER_HZ = 6.744099e9
 TARGET_IF_HZ = 50e6
 READOUT_LO_FREQUENCY_HZ = NOMINAL_CENTER_HZ - TARGET_IF_HZ
 READOUT_LO_POWER_DBM = 21.0
@@ -45,16 +46,16 @@ GAPLESS_NUMBER_OF_SAMPLES = 10_000_000
 BURST_READOUT_LENGTH_NS = 10_000_000
 
 # Software demod target: 20 MHz effective rate → 10 MHz Nyquist
-EFFECTIVE_SAMPLE_RATE_HZ = 20e6
+EFFECTIVE_SAMPLE_RATE_HZ = 30e6
 
 # Fast tier VBW averaging: number of independent bursts to capture and
 # average. Each burst is ~5 ms, so 10 bursts = ~50 ms total hardware time.
 # More bursts = smoother fast-tier PSD without losing frequency resolution.
 # (The slow tier already has ~2400 Welch segments — it doesn't need this.)
-NUMBER_OF_FAST_BURSTS = 4
+NUMBER_OF_FAST_BURSTS = 3
 
 # PSD stitching crossover: 10 kHz (well inside the overlap region)
-CROSSOVER_FREQUENCY_HZ = 10_000.0
+CROSSOVER_FREQUENCY_HZ = 100_000.0
 
 # AM stitching: disabled by default. The fast tier (software demod) and
 # slow tier (FPGA demod) produce I/Q at different absolute scales. Phase
@@ -62,6 +63,17 @@ CROSSOVER_FREQUENCY_HZ = 10_000.0
 # (sqrt(I²+Q²) depends on gain). Until the two demod paths are
 # cross-calibrated, AM stitching shows a ~20 dB systematic offset.
 ENABLE_AM_STITCHING = False
+
+# ── Phase Noise Fit Configuration ──
+# Which power-law slopes to include in the L(f) fit.
+# Comment/uncomment to enable/disable individual terms.
+FIT_SLOPES = frozenset({
+    PhaseNoiseSlope.F0,   # b_0:   white phase (flat floor)
+    # PhaseNoiseSlope.F1, # b_{-1}: flicker phase (1/f)
+    PhaseNoiseSlope.F2,   # b_{-2}: white frequency (1/f^2)
+    PhaseNoiseSlope.F3,   # b_{-3}: flicker frequency (1/f^3)
+    # PhaseNoiseSlope.F4,   # b_{-4}: frequency random walk (1/f^4)
+})
 
 # ── Coarse Sweep Parameters ──
 # Quick emission sweep to find the actual carrier peak before phase noise
@@ -368,6 +380,7 @@ print("\n=== Fitting phase noise power-law model ===")
 phase_noise_coefficients = fit_phase_noise_model(
     stitched_pm_frequency_hz,
     stitched_pm_dbc_per_hz,
+    fit_slopes=FIT_SLOPES,
 )
 corner_frequencies = compute_phase_noise_corner_frequencies(phase_noise_coefficients)
 
@@ -375,6 +388,7 @@ print(f"  b_0  (white phase):    {phase_noise_coefficients.white_phase:.2e}")
 print(f"  b_-1 (flicker phase):  {phase_noise_coefficients.flicker_phase:.2e}")
 print(f"  b_-2 (white freq):     {phase_noise_coefficients.white_frequency:.2e}")
 print(f"  b_-3 (flicker freq):   {phase_noise_coefficients.flicker_frequency:.2e}")
+print(f"  b_-4 (freq RW):        {phase_noise_coefficients.frequency_random_walk:.2e}")
 print("  Corner frequencies:")
 for corner_name, corner_value in corner_frequencies.items():
     if corner_value is not None:
@@ -386,6 +400,8 @@ plot_phase_noise_with_fit(
     stitched_pm_dbc_per_hz,
     phase_noise_coefficients,
     title=f"Phase Noise Fit — {NOMINAL_CENTER_HZ / 1e9:.6f} GHz",
+    y_min_dbc=-140,
+    fit_slopes=FIT_SLOPES,
 )
 
 

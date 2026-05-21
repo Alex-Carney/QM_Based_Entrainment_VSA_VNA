@@ -8,7 +8,9 @@ from frequency_stability.noise_model import (
     evaluate_allan_deviation_model,
 )
 from frequency_stability.phase_noise import (
+    ALL_SLOPES,
     PhaseNoiseModelCoefficients,
+    PhaseNoiseSlope,
     compute_phase_noise_corner_frequencies,
     evaluate_phase_noise_model,
 )
@@ -43,13 +45,15 @@ def plot_phase_noise_with_fit(
     phase_noise_dbc_per_hz: np.ndarray,
     coefficients: PhaseNoiseModelCoefficients,
     title: str | None = None,
+    y_min_dbc: float | None = None,
+    fit_slopes: frozenset[PhaseNoiseSlope] = ALL_SLOPES,
 ) -> None:
     figure, axes = plt.subplots(figsize=(11, 7))
 
-    # Measured data — thick and prominent
+    # Measured data — thick and prominent (no legend entry)
     axes.semilogx(
         offset_frequency_hz, phase_noise_dbc_per_hz,
-        color="blue", linewidth=2, alpha=0.9, label="Measured",
+        color="blue", linewidth=2, alpha=0.9,
     )
 
     # Smooth frequency axis for component lines
@@ -61,30 +65,48 @@ def plot_phase_noise_with_fit(
 
     # Individual component asymptotes — thin dashed lines
     # Labels use PHASE NOISE slope notation (what you see on the L(f) plot)
+    # Each entry: (label, coefficient_value, exponent, color, PhaseNoiseSlope)
     component_definitions = [
-        (r"$b_0$: White PM (flat)", coefficients.white_phase, 0, "#2ca02c"),
-        (r"$b_{-1}$: Flicker PM ($f^{-1}$)", coefficients.flicker_phase, -1, "#ff7f0e"),
-        (r"$b_{-2}$: $f^{-2}$ PM", coefficients.white_frequency, -2, "#9467bd"),
-        (r"$b_{-3}$: $f^{-3}$ PM", coefficients.flicker_frequency, -3, "#d62728"),
+        (r"$b_0$: White PM (flat)", coefficients.white_phase, 0, "#2ca02c", PhaseNoiseSlope.F0),
+        (r"$b_{-1}$: Flicker PM ($f^{-1}$)", coefficients.flicker_phase, -1, "#ff7f0e", PhaseNoiseSlope.F1),
+        (r"$b_{-2}$: $f^{-2}$ PM", coefficients.white_frequency, -2, "#9467bd", PhaseNoiseSlope.F2),
+        (r"$b_{-3}$: $f^{-3}$ PM", coefficients.flicker_frequency, -3, "#d62728", PhaseNoiseSlope.F3),
+        (r"$b_{-4}$: $f^{-4}$ PM (RW FM)", coefficients.frequency_random_walk, -4, "#17becf", PhaseNoiseSlope.F4),
     ]
 
     data_min = np.min(phase_noise_dbc_per_hz)
     data_max = np.max(phase_noise_dbc_per_hz)
     plot_range = data_max - data_min
 
-    for label, coefficient_value, exponent, color in component_definitions:
+    for label, coefficient_value, exponent, color, slope in component_definitions:
+        # Was this slope excluded from the fit entirely?
+        if slope not in fit_slopes:
+            axes.plot([], [], linestyle="--", linewidth=1, color=color,
+                      alpha=0.4, label=label + "  [EXCLUDED]")
+            continue
+
         if exponent == 0:
             component_lf = np.full_like(frequency_fit, 10.0 * np.log10(coefficient_value))
         else:
             component_lf = 10.0 * np.log10(coefficient_value / frequency_fit ** (-exponent))
 
-        # Only plot if the component is within the visible range
+        # Included in fit but value too small to show — solver couldn't find it
         if np.max(component_lf) > data_min - 20:
             axes.semilogx(
                 frequency_fit, component_lf,
                 linestyle="--", linewidth=1, color=color,
                 alpha=0.7, label=label,
             )
+        else:
+            axes.plot([], [], linestyle="--", linewidth=1, color=color,
+                      alpha=0.4, label=label + "  [NOT FIT]")
+
+    # Total model curve — thin so it doesn't overpower the measured data (no legend entry)
+    total_model_dbc = evaluate_phase_noise_model(frequency_fit, coefficients)
+    axes.semilogx(
+        frequency_fit, total_model_dbc,
+        color="black", linewidth=1.2, alpha=0.5,
+    )
 
     # Corner frequencies — vertical dashed lines with labels
     corners = compute_phase_noise_corner_frequencies(coefficients)
@@ -93,6 +115,7 @@ def plot_phase_noise_with_fit(
         "leeson_frequency_hz": (r"$f_L$ (Leeson)", "#9467bd"),
         "flicker_corner_hz": (r"$f_c$ (flicker)", "#d62728"),
         "flicker_phase_corner_hz": (r"$f_{1/f}$ (flicker phase)", "#ff7f0e"),
+        "random_walk_corner_hz": (r"$f_{RW}$ (random walk)", "#17becf"),
     }
 
     for corner_key, (corner_label, corner_color) in corner_labels.items():
@@ -114,7 +137,8 @@ def plot_phase_noise_with_fit(
         f"$b_0$ (flat)      = {coefficients.white_phase:.2e}\n"
         f"$b_{{-1}}$ ($f^{{-1}}$)  = {coefficients.flicker_phase:.2e}\n"
         f"$b_{{-2}}$ ($f^{{-2}}$)  = {coefficients.white_frequency:.2e}\n"
-        f"$b_{{-3}}$ ($f^{{-3}}$)  = {coefficients.flicker_frequency:.2e}"
+        f"$b_{{-3}}$ ($f^{{-3}}$)  = {coefficients.flicker_frequency:.2e}\n"
+        f"$b_{{-4}}$ ($f^{{-4}}$)  = {coefficients.frequency_random_walk:.2e}"
     )
     axes.text(
         0.02, 0.02, coeff_text, transform=axes.transAxes,
@@ -122,11 +146,14 @@ def plot_phase_noise_with_fit(
         bbox=dict(boxstyle="round,pad=0.3", facecolor="white", alpha=0.8),
     )
 
-    axes.set_title(title or r"Phase Noise $\mathcal{L}(f)$ — Power-Law Fit")
-    axes.set_xlabel("Frequency Offset from Carrier (Hz)")
-    axes.set_ylabel(r"$\mathcal{L}(f)$ (dBc/Hz)")
+    axes.set_title(title or r"Phase Noise $\mathcal{L}(f)$ — Power-Law Fit", fontsize=16)
+    axes.set_xlabel("Frequency Offset from Carrier (Hz)", fontsize=14)
+    axes.set_ylabel(r"$\mathcal{L}(f)$ (dBc/Hz)", fontsize=14)
+    axes.tick_params(labelsize=12)
+    if y_min_dbc is not None:
+        axes.set_ylim(bottom=y_min_dbc)
     axes.grid(True, which="both", ls="--", alpha=0.4)
-    axes.legend(fontsize=8, loc="upper right")
+    axes.legend(fontsize=9, loc="center left")
 
     plt.tight_layout()
     plt.show(block=False)
@@ -305,7 +332,7 @@ def plot_pm_am_panel(
     title: str | None = None,
 ) -> None:
     figure, axes = plt.subplots(2, 2, figsize=(16, 10), sharex="col")
-    figure.suptitle(title or "PM / AM Noise Analysis", fontsize=16)
+    figure.suptitle(title or "PM / AM Noise Analysis", fontsize=12)
 
     # Top Left: PM Allan Deviation (points, not lines)
     axes[0, 0].loglog(pm_slow_taus, pm_slow_adev, color="blue",

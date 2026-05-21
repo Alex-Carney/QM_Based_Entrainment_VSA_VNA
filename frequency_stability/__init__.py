@@ -16,13 +16,18 @@ from frequency_stability.noise_model import (
     fit_noise_model,
 )
 from frequency_stability.phase_noise import (
+    ALL_SLOPES,
+    PhaseNoiseFitResult,
     PhaseNoiseModelCoefficients,
+    PhaseNoiseSlope,
+    compute_flicker_corner_with_uncertainty,
     compute_phase_noise_corner_frequencies,
     compute_phase_noise_psd,
     detrend_phase,
     evaluate_phase_noise_model,
     extract_phase_residuals,
     fit_phase_noise_model,
+    fit_phase_noise_model_with_covariance,
     log_bin_psd,
 )
 from frequency_stability.plotting import (
@@ -42,14 +47,18 @@ from frequency_stability.psd_stitching import (
 from frequency_stability.software_demodulation import demodulate_raw_adc
 
 __all__ = [
+    "ALL_SLOPES",
     "NoiseModelCoefficients",
+    "PhaseNoiseFitResult",
     "PhaseNoiseModelCoefficients",
+    "PhaseNoiseSlope",
     "compute_amplitude_noise_psd",
     "compute_amplitude_oadev",
     "compute_and_stitch_allan_variance",
     "compute_and_stitch_am_allan_variance",
     "compute_and_stitch_phase_noise",
     "compute_confidence_intervals",
+    "compute_flicker_corner_with_uncertainty",
     "compute_fractional_amplitude",
     "compute_oadev",
     "compute_phase_noise_corner_frequencies",
@@ -63,6 +72,7 @@ __all__ = [
     "extract_pm_and_am",
     "fit_noise_model",
     "fit_phase_noise_model",
+    "fit_phase_noise_model_with_covariance",
     "log_bin_psd",
     "plot_amplitude_noise",
     "plot_composite_phase_noise",
