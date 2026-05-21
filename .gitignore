@@ -15,3 +15,7 @@ wheels/
 refs/
 plans/
 cache/
+
+*.png
+*.npz
+*.csv
